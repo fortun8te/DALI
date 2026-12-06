@@ -243,6 +243,10 @@ final class CaptureController: @unchecked Sendable {
     // on this queue, and a utility thread starves under load exactly when the
     // room needs it.
     private let analysisQueue = DispatchQueue(label: "dali.analysis", qos: .userInitiated)
+    private let visualizationEnabled = Atomic<Bool>(true)
+    func setVisualizationEnabled(_ enabled: Bool) {
+        visualizationEnabled.store(enabled, ordering: .relaxed)
+    }
     private var _level: Double = 0
     private var _bass: Double = 0
     private var _treble: Double = 0
@@ -908,8 +912,9 @@ final class CaptureController: @unchecked Sendable {
                     seconds: Double(data.count) / Double(Self.bytesPerSecond), fromTap: true) {
                 self.reportSourceSilence(flipped, token: token)
             }
-            let capturedAt = Date()
-            if self.analysisBacklog.load(ordering: .relaxed) < 8 {
+            if self.visualizationEnabled.load(ordering: .relaxed),
+               self.analysisBacklog.load(ordering: .relaxed) < 8 {
+                let capturedAt = Date()
                 _ = self.analysisBacklog.wrappingAdd(1, ordering: .relaxed)
                 self.analyze(data, capturedAt: capturedAt, session: session, token: token)
             }
@@ -1136,7 +1141,8 @@ final class CaptureController: @unchecked Sendable {
                         seconds: Double(fill) / Double(Self.bytesPerSecond), fromTap: false) {
                     reportSourceSilence(flipped, token: token)
                 }
-                if analysisBacklog.load(ordering: .relaxed) < 8 {
+                if self.visualizationEnabled.load(ordering: .relaxed),
+                   analysisBacklog.load(ordering: .relaxed) < 8 {
                     _ = analysisBacklog.wrappingAdd(1, ordering: .relaxed)
                     analyze(zeros, capturedAt: Date(), session: session, token: token)
                 }
@@ -1151,8 +1157,15 @@ final class CaptureController: @unchecked Sendable {
                silentFor > stallRebuildAfter * pow(2.0, Double(stallAttempts)) {
                 stallReason = String(format: "no tap callbacks for %.0fs", silentFor)
             }
+            // Probe until the source state is known (first tick after every
+            // start/rebuild), then throttle to buffer staleness: querying a
+            // source with fresh buffers is pure waste. lastBufferMono is
+            // seeded at start, so gating on it alone would never probe an
+            // idle source and the stall watchdog would read idle silence as
+            // a dead tap (false rebuild).
+            let shouldPollActivity = sourceActive == nil || (now - lastBufferMono) >= 0.8
             lock.unlock()
-            sampleSourceActivity(session: session)
+            if shouldPollActivity { sampleSourceActivity(session: session) }
             if let stallReason { requestRecovery(stallReason, after: 0, session: session) }
         }
         t.resume()

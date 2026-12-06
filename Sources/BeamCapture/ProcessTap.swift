@@ -134,7 +134,9 @@ final class TapConsumer: @unchecked Sendable {
         let bytesPerFrame = ctx.bytesPerFrame
         let perBuffer = ctx.channelsPerBuffer
         while !stopFlag.load(ordering: .acquiring) {
+            var drained = false
             while !stopFlag.load(ordering: .acquiring), ring.readableBytes() >= TapContext.recordHeaderBytes {
+                drained = true
                 var f32: UInt32 = 0
                 ring.copyOut(&f32, count: 4, at: 0)
                 let frames = Int(f32)
@@ -178,7 +180,9 @@ final class TapConsumer: @unchecked Sendable {
                 ring.release(recordBytes)
                 if ok, !stopFlag.load(ordering: .acquiring) { handler?(pcm) }
             }
-            usleep(1500)
+            // Adaptive sleep: 512 frames @ 48 kHz arrives every ~10.7 ms, so
+            // sleeping 5 ms right after draining avoids ~4x idle wakeups.
+            usleep(drained ? 5000 : 2000)
         }
     }
 

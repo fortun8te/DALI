@@ -70,7 +70,7 @@ A short setup flow in the same style as the app. Click any screen to see it at f
 | --- | --- | --- |
 | YouTube and Shorts | HTML video timing, seek/pause handling, visible clip selection | Automated player and feed regressions; live-site testing still needed |
 | TikTok | Visible active video selection, recycled element and source handling | Automated feed fixtures; login-dependent live-site testing still needed |
-| Instagram Reels | Picture delay bypassed; audio activity still reported to DALI | Automated bypass regressions; live-site audio reporting still needs testing |
+| Instagram Reels | Picture delayed; scripted loops play straight through; swiping hands the old Reel back and starts the next in sync | Automated Reels regressions plus an opt-in live check (`chrome-extension/tools/harness/reels-live-check.mjs`, logged out, muted test browser) |
 | Other HTML video players | Generic HTML video support | Depends on the player and browser restrictions |
 | DRM, protected video, picture-in-picture and fullscreen | Browser restrictions can prevent delayed rendering | Not guaranteed; use normal playback when unavailable |
 | Live streams | Player-dependent | Not guaranteed |

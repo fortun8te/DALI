@@ -188,6 +188,25 @@ void
 input_buffer_full_cb(input_cb cb);
 
 /*
+ * DALI patch: bytes waiting in the input buffer (read by the input from the
+ * source, not yet read by the player).
+ */
+size_t
+input_buffered_bytes(void);
+
+/*
+ * DALI patch: for a live source, audio that waited in the input buffer while
+ * the player was not reading (speakers starting, an underrun refilling the
+ * whole buffer) would otherwise be played that much late for the rest of the
+ * session. Drops the oldest bytes so at most keep_bytes remain, in whole
+ * frames, stopping at the first marker other than a sync marker.
+ *
+ * @return       Number of bytes dropped
+ */
+size_t
+input_drop_oldest(size_t keep_bytes, size_t frame_bytes);
+
+/*
  * Tells the input to start, i.e. after calling this function the input buffer
  * will begin to fill up, and should be read periodically with input_read(). If
  * called while another item is still open, it will be closed and the input

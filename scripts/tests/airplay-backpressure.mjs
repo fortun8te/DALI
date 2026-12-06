@@ -53,6 +53,12 @@ const common = [
 
 // Exercise the real callback's timing section in both platform branches. The
 // omitted remainder handles source/encoder/output APIs, not tick accounting.
+// pb_timer_start runs inside player_playback_start, which the input thread calls
+// while holding the input buffer lock. Reading that buffer here deadlocked every
+// resume after an underrun suspend (2026-11-30 to 2026-12-04).
+assert.doesNotMatch(functionBody(player, 'pb_timer_start').replace(/\/\/[^\n]*/g, ''), /pb_live_trim\(|input_(buffered_bytes|drop_oldest|read)\(/,
+  'pb_timer_start must not touch the input buffer');
+
 const playback = functionBody(player, 'playback_cb');
 const timingEnd = playback.indexOf('// One compact timing-health line');
 assert.ok(timingEnd > 0, 'Timing extraction boundary is missing');

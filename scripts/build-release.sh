@@ -39,8 +39,13 @@ mkdir -p "$APP/Contents/Resources/ChromeExtension"
 python3 scripts/package-extension.py "$APP/Contents/Resources/ChromeExtension"
 if [ -d licenses ]; then cp -R licenses "$APP/Contents/Resources/ThirdPartyLicenses"; fi
 /usr/bin/xattr -cr "$APP"
-SIGN_ARGS=(--force --sign "$IDENTITY" --options runtime)
-if [ "$IDENTITY" != '-' ]; then SIGN_ARGS+=(--timestamp); fi
+# Hardened runtime only with a real identity. An AD-HOC signed binary with
+# --options runtime fails to map its own dylibs on recent macOS: dyld aborts
+# with "mapping process and mapped file (non-platform) have different Team IDs"
+# (verified 2026-12-06: the owntone helper crash-looped at launch until the
+# runtime flag was dropped from the ad-hoc signature).
+SIGN_ARGS=(--force --sign "$IDENTITY")
+if [ "$IDENTITY" != '-' ]; then SIGN_ARGS+=(--options runtime --timestamp); fi
 for binary in "$APP/Contents/Helpers/owntone/lib/"*.dylib "$APP/Contents/Helpers/owntone/lib/"*.so "$APP/Contents/Helpers/owntone/owntone"; do
   codesign "${SIGN_ARGS[@]}" "$binary"
 done

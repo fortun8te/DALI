@@ -73,6 +73,35 @@ final class DALIStore {
             // While the room is live or connecting, ask macOS for precise timers and no App Nap
             // so a busy Mac does not coalesce or stretch the capture, level and recovery timing.
             if backendEnabled { setLatencyCritical(phase.isOn) }
+            // The grey "Connecting…" state must never be unbounded: a wedged
+            // engine or a stuck startup chain used to leave it on screen for
+            // minutes with nothing on it the user could act on. Arm a watchdog
+            // on every entry into .starting and disarm it on every exit.
+            if phase == .starting {
+                armStartingWatchdog()
+            } else {
+                startingWatchdog?.cancel()
+                startingWatchdog = nil
+            }
+        }
+    }
+
+    /// How long a start may stay in `.starting` before the room stops
+    /// pretending to connect and surfaces a retryable error instead.
+    var startingDeadline: TimeInterval = 30
+    private var startingWatchdog: Task<Void, Never>?
+
+    private func armStartingWatchdog() {
+        startingWatchdog?.cancel()
+        let generation = streamGeneration
+        let deadline = startingDeadline
+        startingWatchdog = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
+            guard !Task.isCancelled, self.phase == .starting,
+                  self.streamGeneration == generation else { return }
+            self.abortWithError("The room is taking too long to connect. Press Play to retry.",
+                                event: "start_timeout")
         }
     }
     private var latencyActivity: NSObjectProtocol?
@@ -175,8 +204,10 @@ final class DALIStore {
     /// The real spectrum, 32 log-spaced bands 0...1 (empty when there is no capture).
     var spectrum: [Float] = []
     /// The capture and health loops continue when the window is covered; only
-    /// visual state publication pauses with the canvas.
-    var roomCanvasVisible = true
+    /// visual state publication and FFT visualization pause with the canvas.
+    var roomCanvasVisible = true {
+        didSet { capture.setVisualizationEnabled(roomCanvasVisible) }
+    }
     /// Beats heard IN THE ROOM so far. The canvas pulses when it changes.
     var beatCount: Int = 0
     /// Capture onset shifted by the same delay as speaker playback.

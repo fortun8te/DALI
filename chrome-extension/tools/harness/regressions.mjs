@@ -350,7 +350,22 @@ test('a genuinely dead draw loop is still rebuilt when the source keeps advancin
   assert.equal(c.api.S.rebuilds.get(c.video), 1);
 });
 
-for (const host of ['www.youtube.com', 'www.tiktok.com', 'feed.example.com']) {
+test('a frozen sync canvas recovers with a frame-quantized media clock', async () => {
+  const c = content();
+  await c.capture();
+  const initial = c.api.S.pipeline;
+  let healed = false;
+  // A 24 fps live stream can report the same media time over several 60 Hz
+  // draws. The visible source moves, but no new frame reaches our canvas.
+  for (let i = 1; i <= 280 && !healed; i++) {
+    c.video.currentTime = Math.floor(i * 24 / 60) / 24;
+    healed = initial.watchdog(initial.armedAt + i * (1000 / 60));
+  }
+  assert.ok(healed);
+  assert.equal(c.api.S.rebuilds.get(c.video), 1);
+});
+
+for (const host of ['www.youtube.com', 'www.tiktok.com', 'www.instagram.com', 'feed.example.com']) {
   test(`${host}: swiping the feed selects the visible video instead of a larger offscreen player`, async () => {
     const c = content({ host });
     await c.capture();
@@ -804,37 +819,222 @@ test('an explicit idle or incompatible app reply overrides transient grace immed
 });
 
 
-for (const host of ['instagram.com', 'www.instagram.com', 'reels.instagram.com']) {
-  test(`${host}: leave Reels untouched while continuing audio playback reports`, async () => {
+// --- 1.2.10: Instagram Reels ------------------------------------------------
+//
+// Measured on the live site (29 Nov 2026, isolated muted Chrome for Testing):
+// Reels have no loop attribute. At the end of a clip Instagram receives
+// pause + ended, then calls play() within ~2 ms, which seeks to 0. A swipe
+// pauses the old <video> and plays the next one ~20 ms later, muted for 2 ms
+// until Instagram copies the unmute across.
+
+// Instagram's scripted loop, in the exact order the live page produced it.
+function reelLoop(c, video = c.video, { restart = true } = {}) {
+  video.currentTime = video.duration;
+  video.paused = true;
+  video.ended = true;
+  c.media('pause', video);
+  c.media('ended', video);
+  if (!restart) return;
+  video.paused = false;
+  video.ended = false;
+  video.currentTime = 0;
+  video.seeking = true;
+  c.media('seeking', video);
+  c.media('play', video);
+  video.seeking = false;
+  c.media('seeked', video);
+  c.media('playing', video);
+}
+
+for (const host of ['instagram.com', 'www.instagram.com']) {
+  test(`${host}: a Reel gets the delayed picture and keeps reporting its audio`, async () => {
     const c = content({ host });
     c.media('play');
+    await c.capture();
+    const p = c.api.S.pipeline;
+    assert.equal(p?.armed, true, 'Reels must be delayed like every other video');
+    assert.equal(c.video.style.visibility, 'hidden');
+    assert.equal(c.api.S.reason, 'ok');
     await c.clock.advance(1100);
-    assert.equal(c.api.S.pipeline, null);
-    assert.equal(c.canvasesCreated, 0, 'never create a delayed-picture overlay');
-    assert.equal(c.video.style.visibility, '');
-    assert.equal(c.video.hasAttribute('data-dali-sync-hidden'), false);
     const playing = c.messages.filter(m => m.type === 'playstate').at(-1);
     assert.equal(playing.playing, true);
-    // Unarmed Instagram audio is cut-eligible, so its own pause still cuts the room.
-    assert.equal(playing.cutEligible, true);
-    assert.equal(playing.held, false);
-    const w = worker();
-    await w.status();
-    await w.message(playing, 2);
-    await w.message({ type: 'playstate', playing: true, cutEligible: true }, 1);
-    await w.message({ type: 'playstate', playing: false, cutEligible: true }, 1);
-    await w.clock.advance(300);
-    assert.equal(w.calls.some(x => x.path === '/cut'), false, 'a paused tab must not mute Instagram');
+    assert.equal(playing.cutEligible, true, 'its own pause still cuts the room');
+    assert.equal(playing.held, true);
   });
 }
 
-test('the Instagram bypass does not match unrelated domains', async () => {
-  for (const host of ['fakeinstagram.com', 'instagram.com.example.com']) {
-    const c = content({ host });
-    await c.capture();
-    assert.equal(c.api.S.pipeline.armed, true, host);
-    assert.equal(c.video.style.visibility, 'hidden', host);
+test('Instagram: a Reel that loops keeps its delayed picture running through the wrap', async () => {
+  const c = content({ host: 'www.instagram.com' });
+  c.video.duration = 6;
+  c.video.currentTime = 0;
+  c.media('play');
+  const p = c.api.S.pipeline;
+  await runFrames(c, 2500);
+  const generation = p.gen;
+  const buffered = p.buffer.length;
+  assert.ok(buffered > 20, 'the last second of the clip is buffered');
+  reelLoop(c);
+  assert.equal(p.armed, true, 'a scripted loop is not a pause');
+  assert.equal(p.gen, generation, 'the buffered end of the clip is kept');
+  assert.equal(p.buffer.length, buffered);
+  assert.equal(c.video.style.visibility, 'hidden');
+  assert.equal(Math.round(p.eff), 900, 'no fresh hold or ramp at the wrap');
+  // Presentation stays one delay behind straight through the wrap.
+  const errors = await runFrames(c, 2000);
+  assert.equal(c.api.S.pipeline, p);
+  assert.equal(p.gen, generation);
+  assert.ok(errors.length > 50 && errors.every(e => Math.abs(e) <= 34),
+    'picture stays within a frame of the room across the loop: ' + Math.max(...errors.map(Math.abs)));
+});
+
+test('Instagram: a draw or frame callback that sees the end before the pause event still holds it', async () => {
+  // Live Chrome: `ended` turns true the moment the playhead reaches the end,
+  // a task before pause/ended are dispatched. A rAF draw or a decoded-frame
+  // callback landing in that gap used to cut the loop out anyway.
+  for (const observer of ['draw', 'capture']) {
+    const c = content({ host: 'www.instagram.com' });
+    c.video.duration = 6;
+    c.video.currentTime = 0;
+    c.media('play');
+    const p = c.api.S.pipeline;
+    await runFrames(c, 2500);
+    const generation = p.gen;
+    c.video.currentTime = c.video.duration;
+    c.video.ended = true;
+    if (observer === 'draw') p.drawTick(); else p.capture();
+    assert.equal(p.armed, true, observer + ' must not cut a clip that is about to loop');
+    reelLoop(c);
+    await runFrames(c, 1500);
+    assert.equal(p.gen, generation, observer + ': the buffered end of the clip is kept');
+    assert.equal(p.armed, true);
   }
+});
+
+test('Instagram: the end of a Reel keeps presenting its delayed tail while the restart is pending', async () => {
+  const c = content({ host: 'www.instagram.com' });
+  c.video.duration = 6;
+  c.video.currentTime = 0;
+  c.media('play');
+  const p = c.api.S.pipeline;
+  await runFrames(c, 2500);
+  const before = p.current;
+  reelLoop(c, c.video, { restart: false });
+  // A draw tick or a stray decoded-frame callback in the gap must not cut.
+  await c.clock.advance(50);
+  p.capture();
+  p.drawTick();
+  assert.equal(p.armed, true);
+  assert.notEqual(p.current, before, 'the buffered tail keeps advancing');
+});
+
+test('Instagram: a Reel that ends without restarting hands the picture back', async () => {
+  const c = content({ host: 'www.instagram.com' });
+  c.video.duration = 6;
+  c.video.currentTime = 0;
+  c.media('play');
+  const p = c.api.S.pipeline;
+  await runFrames(c, 2500);
+  reelLoop(c, c.video, { restart: false });
+  await c.clock.advance(400);
+  p.drawTick();
+  assert.equal(p.armed, false, 'a real end still restores the page');
+  assert.equal(p.buffer.length, 0);
+  assert.equal(c.video.style.visibility, '');
+  assert.ok(c.bitmaps.filter(b => b !== p.current?.bmp).every(b => b.closed), 'frame memory released');
+  // Replaying it later is a fresh start with the full delay.
+  c.video.paused = false; c.video.ended = false; c.video.currentTime = 0;
+  c.media('play');
+  await c.capture();
+  assert.equal(p.armed, true);
+  assert.equal(p.eff, 900);
+  assert.equal(p.ramped, false);
+});
+
+for (const scenario of [
+  { label: 'a seek elsewhere', act: (c) => { c.video.paused = false; c.video.ended = false; c.video.currentTime = 3; c.media('seeking'); } },
+  { label: 'a new source', act: (c) => { c.media('emptied'); c.media('loadstart'); } },
+]) {
+  test(`Instagram: ${scenario.label} while a Reel's end is held still cuts out at once`, async () => {
+    const c = content({ host: 'www.instagram.com' });
+    c.video.duration = 6;
+    c.video.currentTime = 0;
+    c.media('play');
+    const p = c.api.S.pipeline;
+    await runFrames(c, 2500);
+    reelLoop(c, c.video, { restart: false });
+    scenario.act(c);
+    assert.equal(p.armed, false);
+    assert.equal(p.buffer.length, 0);
+    assert.equal(c.video.style.visibility, '');
+  });
+}
+
+test('Instagram: pausing a Reel mid-clip still cuts out instantly', async () => {
+  const c = content({ host: 'www.instagram.com' });
+  c.media('play');
+  const p = c.api.S.pipeline;
+  await runFrames(c, 1500);
+  c.video.paused = true;
+  c.media('pause');
+  assert.equal(p.armed, false);
+  assert.equal(p.buffer.length, 0);
+  assert.equal(c.video.style.visibility, '');
+});
+
+test('Instagram: swiping to the next Reel restores the old one and starts the new one in sync', async () => {
+  const c = content({ host: 'www.instagram.com' });
+  c.video.rect = { width: 372, height: 663, left: 453, top: 73 };
+  c.video.duration = 30;
+  c.media('play');
+  const old = c.api.S.pipeline;
+  await runFrames(c, 2000);
+  assert.equal(old.armed, true);
+  const next = c.makeVideo({ rect: { width: 372, height: 663, left: 453, top: 770 }, paused: true, muted: true, currentTime: 0, duration: 14 });
+  c.videos.push(next);
+  // Live order: old pause, next play (still muted), unmute 2 ms later, then the snap scroll.
+  c.video.paused = true;
+  c.media('pause');
+  assert.equal(old.armed, false, 'the swiped-away Reel is handed back at once');
+  next.paused = false;
+  c.media('play', next);
+  next.muted = false;
+  c.media('volumechange', next);
+  c.video.rect.top = -624;
+  next.rect.top = 73;
+  c.window.dispatch('scroll');
+  await c.clock.advance(150);
+  const p = c.api.S.pipeline;
+  assert.equal(p?.video, next);
+  assert.equal(old.detached, true);
+  assert.equal(c.video.style.visibility, '');
+  next.currentTime = 0.05;
+  await c.capture();
+  assert.equal(p.armed, true);
+  assert.equal(p.eff, 900, 'a new Reel holds its first frame until its sound lands');
+  assert.equal(p.ramped, false);
+  assert.equal(next.style.visibility, 'hidden');
+});
+
+test('audio from an Instagram tab keeps a paused tab elsewhere from muting the room', async () => {
+  const w = worker();
+  await w.status();
+  await w.message({ type: 'playstate', playing: true, cutEligible: true }, 2);
+  await w.message({ type: 'playstate', playing: true, cutEligible: true }, 1);
+  await w.message({ type: 'playstate', playing: false, cutEligible: true }, 1);
+  await w.clock.advance(300);
+  assert.equal(w.calls.some(x => x.path === '/cut'), false, 'a paused tab must not mute Instagram');
+});
+
+test('Instagram: a scripted loop never asks the room to cut its sound', async () => {
+  const w = worker();
+  await w.status();
+  await w.message({ type: 'playstate', playing: true, cutEligible: true }, 1);
+  // pause + ended, then play() 2 ms later.
+  await w.message({ type: 'playstate', playing: false, cutEligible: false }, 1);
+  await w.clock.advance(2);
+  await w.message({ type: 'playstate', playing: true, cutEligible: true }, 1);
+  await w.clock.advance(500);
+  assert.equal(w.calls.some(x => x.path === '/cut'), false);
 });
 
 
@@ -942,7 +1142,7 @@ test('a 60fps source retains its cadence with a 700ms picture delay', async () =
   await runFrames(c, 1000, { step: 1000 / 60 });
   assert.ok(p.captureCount >= 59, 'decoded frames must not be capped at thirty per second');
   assert.equal(p.capFps, 60);
-  assert.ok(p.bufferBytes <= 256 * 1024 * 1024);
+  assert.ok(p.bufferBytes <= 512 * 1024 * 1024);
 });
 
 test('early and late decoded callbacks preserve 60fps cadence and presentation timestamps', async () => {
@@ -1067,8 +1267,47 @@ test('portrait capture retains the full four-second delay within its memory budg
   assert.ok(p.capFps >= 10);
   assert.ok(p.capacity >= Math.ceil(4 * p.capFps) + 6,
     `${p.capacity} frames at ${p.capFps}fps cannot retain four seconds plus capture headroom`);
-  assert.ok(p.frameBytes * p.capacity <= 256 * 1024 * 1024);
+  assert.ok(p.frameBytes * p.capacity <= 512 * 1024 * 1024);
   assert.ok(Math.abs(p.capW / p.capH - 1280 / 2276) < 0.002);
+});
+
+test('a 1080p rendition on a Retina screen is delayed at full 1080p, not 720p', async () => {
+  const c = content();
+  await settle();
+  c.window.devicePixelRatio = 2;
+  c.video.videoWidth = 1920;
+  c.video.videoHeight = 1080;
+  c.video.rect = { width: 1280, height: 720, left: 0, top: 0 };
+  c.api.applyStatus({ running: true, streaming: true, delayMs: 1000 });
+  const p = c.api.S.pipeline;
+  p.syncGeometry(true);
+  assert.equal(p.capW, 1920);
+  assert.equal(p.capH, 1080);
+  assert.ok(p.capacity >= Math.ceil(1 * 30) + 6);
+  assert.ok(p.frameBytes * p.capacity <= 512 * 1024 * 1024);
+});
+
+test('2x speed keeps every decoded frame and a sharp picture through the re-plan', async () => {
+  const c = content();
+  await settle();
+  c.window.devicePixelRatio = 2;
+  c.video.videoWidth = 1920;
+  c.video.videoHeight = 1080;
+  c.video.rect = { width: 1280, height: 720, left: 0, top: 0 };
+  c.runtime.sendMessage = async () => ({ running: true, streaming: true, delayMs: 1400 });
+  c.api.applyStatus({ running: true, streaming: true, delayMs: 1400 });
+  c.media('play');
+  const p = c.api.S.pipeline;
+  await runFrames(c, 1500, { step: 1000 / 30 });
+  c.video.playbackRate = 2;
+  const before = p.captureCount;
+  await runFrames(c, 2000, { step: 1000 / 60 });
+  assert.ok(p.captureCount - before >= 115, `${p.captureCount - before} of ~120 decoded frames captured at 2x`);
+  assert.equal(p.capFps, 60);
+  assert.ok(p.capW >= 1280, `capture fell to ${p.capW}px wide at 2x`);
+  assert.ok(p.capacity >= Math.ceil(1.4 * 60) + 6, 'the ring must hold the whole delay at the doubled rate');
+  assert.ok(p.bufferBytes <= 512 * 1024 * 1024);
+  assert.equal(p.armed, true);
 });
 
 test('an older asynchronous capture never replaces a newer presented frame', async () => {

@@ -13,8 +13,9 @@ extension Color {
                   blue: Double(hex & 0xFF) / 255)
     }
 
-    /// The window ground. Opaque, near-black.
-    static let ink     = Color(hex: 0x0B0C0E)
+    /// The window ground. Opaque, deep black: screenshots must read black too,
+    /// not the lifted grey a 0x0B0C0E ground gave (see the promo fix, 6613e03).
+    static let ink     = Color(hex: 0x030304)
     /// Cards and controls sit one step up.
     static let surface = Color(hex: 0x141518)
     /// Pressed / selected surfaces.
@@ -51,7 +52,7 @@ extension Color {
 }
 
 extension NSColor {
-    static let daliInk = NSColor(srgbRed: 0x0B / 255, green: 0x0C / 255, blue: 0x0E / 255, alpha: 1)
+    static let daliInk = NSColor(srgbRed: 0x03 / 255, green: 0x03 / 255, blue: 0x04 / 255, alpha: 1)
 }
 
 // MARK: - Geometry

@@ -33,7 +33,7 @@ To check the active version, open the extension's **service worker** console
 from `chrome://extensions`. This release prints:
 
 ```
-[DALI Video Sync] v1.2.7  build 2026-11-28.a
+[DALI Video Sync] v1.2.11  build 2026-12-03.b
 ```
 
 ## Video support
@@ -42,7 +42,7 @@ from `chrome://extensions`. This release prints:
 | --- | --- |
 | YouTube and Shorts | Normal playback, buffering, seeking, reused ad/video elements, feed changes, cached-page return |
 | TikTok | Visible feed selection, swiping past an older playing video, replacing the video element |
-| Instagram Reels | Left untouched so the original player remains usable; picture delay is not supported |
+| Instagram Reels | Delayed picture, scripted end-of-clip loops played straight through, swiping to the next Reel, mid-clip pause, a clip that really ends |
 | Other HTML video players | Standard video elements, embedded frames, open shadow-root discovery, source and layout changes |
 
 These are tests of actual extension code against controlled browser and media
@@ -57,6 +57,43 @@ YouTube's normal fullscreen player container can contain the overlay.
 The delay comes from DALI's stable configured buffer, engine scheduling
 allowance. Receiver-specific latency and network conditions can still
 need in-room calibration. A clean browser test cannot prove speaker lip-sync.
+
+## What changed in 1.2.11
+
+- Whop (`mux-player` / `mux-video`) now automatically locks to the highest available
+  video resolution instead of sitting on Auto (270p–480p), via a MAIN-world helper
+  (`whop-quality.js`) that disables `capLevelToPlayerSize` and selects the top
+  rendition on load and lesson changes.
+- Fixed an overlay positioning bug in `syncGeometry()` where a canvas that started
+  `display: none` fell back to `position: fixed` and stayed trapped in `fixed`
+  positioning once armed (because `position: fixed` elements always report
+  `offsetParent === null`), breaking relative anchoring inside `<mux-video>` shadow
+  DOM.
+- `mutationTouchesVideo()` now detects custom elements and shadow-DOM hosts
+  (`<mux-player>`, `<mux-video>`) immediately on mount/navigation instead of waiting
+  for the 4-second discovery sweep.
+
+## What changed in 1.2.10
+
+- Instagram Reels now get the delayed picture. Until now Instagram was left
+  alone, so a Reel's picture ran a full delay ahead of the speakers.
+- Reels loop in script, not with the loop attribute: the clip ends, then
+  Instagram calls play() a few milliseconds later. That used to drop the
+  buffer and freeze the restarted clip's first frame for the whole delay,
+  while the room was still playing the end of the clip. The end of a clip is
+  now held for 250 ms; a restart from the top carries the delayed picture
+  straight through, and a clip that really ended is handed back as before.
+- Live check on instagram.com/reels (logged out, muted test browser): steady
+  presentation one delay behind, loops without a cut or a freeze, and each
+  swipe hands the old Reel back and starts the next one in sync.
+
+## What changed in 1.2.9
+
+- The delayed picture keeps the player's resolution up to 1920 wide (it was
+  capped at 1280, so 1080p looked like 720p on a Retina screen).
+- At 1.25x to 2x the decoded frame rate rises; the ring is now sized for it,
+  so 2x keeps every frame instead of every other one. When memory is short,
+  resolution gives way (not below 1280) before frame rate does.
 
 ## What changed in 1.2.7
 

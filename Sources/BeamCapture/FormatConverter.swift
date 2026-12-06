@@ -18,6 +18,10 @@ public final class FormatConverter {
     private var rng: UInt32 = 0x9E3779B9      // xorshift32 state, persists across buffers
 
     private var volume: PCMVolumeRamp
+    /// Consecutive frames where one stereo channel is active and the other is near-silent (e.g. mono call mic routed to L or R only).
+    private var oneSidedFrames = 0
+    /// Smooth 0...1 blend into centered mono so one-sided call audio plays evenly on both speakers without touching normal stereo music.
+    private var monoBlend: Float = 0
     public var appliedMasterGain: Double { volume.applied }
     // Source state before software master gain, for tap/silence recovery.
     public private(set) var outputWasSilent = true
@@ -94,6 +98,41 @@ public final class FormatConverter {
               let ch = outBuf.floatChannelData else { return nil }
         let count = Int(outBuf.frameLength) * Int(outFormat.channelCount)
         let samples = UnsafeMutableBufferPointer(start: ch[0], count: count)
+        // Auto-center sustained one-sided audio (e.g. a call participant whose mono mic only outputs on L or R)
+        // so it plays as clean mono across both speakers instead of only one side.
+        if outFormat.channelCount == 2 {
+            let frames = Int(outBuf.frameLength)
+            var leftSq = 0.0, rightSq = 0.0
+            for f in 0..<frames {
+                let l = samples[f * 2], r = samples[f * 2 + 1]
+                if l.isFinite { leftSq += Double(l) * Double(l) }
+                if r.isFinite { rightSq += Double(r) * Double(r) }
+            }
+            let denom = Double(max(1, frames))
+            let lMS = leftSq / denom, rMS = rightSq / denom
+            let louder = max(lMS, rMS), quieter = min(lMS, rMS)
+            // Active > -48 dBFS (~1.6e-5) and other channel > 30 dB quieter (1000x less power) for >= 150ms.
+            let isOneSided = louder > 1.6e-5 && quieter < louder * 0.001
+            if isOneSided {
+                oneSidedFrames = min(oneSidedFrames + frames, 44100)
+            } else if louder > 1.6e-5 {
+                oneSidedFrames = max(0, oneSidedFrames - frames * 2)
+            }
+            let targetBlend: Float = oneSidedFrames >= Int(Self.pipeSampleRate * 0.15) ? 1.0 : 0.0
+            if targetBlend > 0 || monoBlend > 0.001 {
+                let step: Float = 1.0 / Float(max(1, Int(Self.pipeSampleRate * 0.05)))
+                for f in 0..<frames {
+                    if monoBlend < targetBlend { monoBlend = min(targetBlend, monoBlend + step) }
+                    else if monoBlend > targetBlend { monoBlend = max(targetBlend, monoBlend - step) }
+                    if monoBlend > 0.0001 {
+                        let l = samples[f * 2], r = samples[f * 2 + 1]
+                        let mono = (l + r) // One side is ~0, so l+r preserves full level of the active side.
+                        samples[f * 2] = l + (mono - l) * monoBlend
+                        samples[f * 2 + 1] = r + (mono - r) * monoBlend
+                    }
+                }
+            }
+        }
         var sourceSquares = 0.0
         for sample in samples where sample.isFinite {
             let value = Double(sample)

@@ -26,12 +26,17 @@ public enum BeamRequestError: Error, Equatable, Sendable, LocalizedError {
 /// an RTSP stall. Every API for one port shares a lane and one on-wire request.
 /// Caller timeout, cancellation and supersession finish only the reply slot.
 protocol BeamHTTPTransport: Sendable {
-    func send(_ request: URLRequest) async throws -> Data
+    func send(_ request: URLRequest, epoch: UInt64) async throws -> Data
 }
 
-struct URLSessionBeamTransport: BeamHTTPTransport {
-    func send(_ request: URLRequest) async throws -> Data {
-        // A session per request prevents reuse of an old engine's socket.
+actor URLSessionBeamTransport: BeamHTTPTransport {
+    private var pool: (epoch: UInt64, session: URLSession)?
+
+    func session(for epoch: UInt64) -> URLSession {
+        if let pool, pool.epoch == epoch { return pool.session }
+        // The lane serializes sends. An epoch change retires the old pool
+        // after its active request has finished, regardless of caller lifetime.
+        pool?.session.finishTasksAndInvalidate()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 60
@@ -44,7 +49,12 @@ struct URLSessionBeamTransport: BeamHTTPTransport {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.connectionProxyDictionary = [:]
         let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        pool = (epoch, session)
+        return session
+    }
+
+    func send(_ request: URLRequest, epoch: UInt64) async throws -> Data {
+        let session = session(for: epoch)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw BeamAPIError(what: "\(request.httpMethod ?? "GET") \(request.url?.path ?? "?") -> \((response as? HTTPURLResponse)?.statusCode ?? -1)")
@@ -317,7 +327,7 @@ final class RequestLane: @unchecked Sendable {
             return true
         }
         guard allowed else { return }
-        do { op.slot.resolve(.success(try await transport.send(op.request))) }
+        do { op.slot.resolve(.success(try await transport.send(op.request, epoch: op.epoch))) }
         catch { op.slot.resolve(.failure(error)) }
     }
 }

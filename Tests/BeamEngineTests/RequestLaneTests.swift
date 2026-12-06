@@ -5,25 +5,28 @@ import XCTest
 actor ControlledBeamTransport: BeamHTTPTransport {
     struct Observation: Sendable {
         let requests: [URLRequest]
+        let epochs: [UInt64]
         let active: Int
         let maxActive: Int
         let cancellations: Int
     }
     private var requests: [URLRequest] = []
+    private var epochs: [UInt64] = []
     private var replies: [CheckedContinuation<Data, Error>] = []
     private var active = 0
     private var maxActive = 0
     private var cancellations = 0
 
-    func send(_ request: URLRequest) async throws -> Data {
+    func send(_ request: URLRequest, epoch: UInt64) async throws -> Data {
         requests.append(request)
+        epochs.append(epoch)
         active += 1
         maxActive = max(maxActive, active)
         defer { active -= 1; if Task.isCancelled { cancellations += 1 } }
         return try await withCheckedThrowingContinuation { replies.append($0) }
     }
     var observation: Observation {
-        Observation(requests: requests, active: active, maxActive: maxActive, cancellations: cancellations)
+        Observation(requests: requests, epochs: epochs, active: active, maxActive: maxActive, cancellations: cancellations)
     }
     func reply(_ data: Data = Data()) {
         precondition(!replies.isEmpty)
@@ -63,6 +66,15 @@ final class RequestLaneTests: XCTestCase {
         if case .failure(let error) = result { return error }
         XCTFail("request unexpectedly succeeded")
         return nil
+    }
+
+    func testTransportKeepsItsSessionWithinAnEpoch() async {
+        let transport = URLSessionBeamTransport()
+        let first = await transport.session(for: 0)
+        let reused = await transport.session(for: 0)
+        let next = await transport.session(for: 1)
+        XCTAssertTrue(first === reused)
+        XCTAssertFalse(first === next)
     }
 
     func testAllProductionAPIsForPortShareOneLane() {
@@ -207,6 +219,7 @@ final class RequestLaneTests: XCTestCase {
         await lane.waitForDrain()
         let observed = await transport.observation
         XCTAssertEqual(observed.requests.map { $0.url!.lastPathComponent }, ["old-active", "current"])
+        XCTAssertEqual(observed.epochs, [oldEpoch, lane.sessionEpoch])
         XCTAssertEqual(observed.cancellations, 0)
     }
 

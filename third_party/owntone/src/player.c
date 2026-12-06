@@ -172,6 +172,8 @@ struct speaker_attr_param
   struct media_quality quality;
   enum media_format format;
   int offset_ms;
+  int channel_mix;
+  bool rear_direct;
 
   int audio_fd;
   int metadata_fd;
@@ -366,6 +368,22 @@ static uint64_t pb_tick_window_max_raw;
 static uint64_t pb_tick_window_bursts;
 static uint64_t pb_tick_window_frames_smoothed;
 static uint64_t pb_tick_window_debt_peak_ns;
+// DALI patch: live pipe audio that queued while the player was not reading.
+// The input keeps reading the pipe while speakers start (or while an underrun
+// refills the whole 2.18 s input buffer before playback resumes). When the
+// timer starts, that audio is seconds old, and since the player then reads
+// exactly in real time it would stay that late for the rest of the session:
+// measured 28 Nov 2026, the room played 2.4 s after the Mac while DALI told
+// the browser 1.0 s. Pipe input older than PB_LIVE_KEEP_MS is dropped when the
+// timer starts and for PB_LIVE_TRIM_WINDOW_MS after (the OS pipe can still hold
+// up to ~0.37 s that the input moves over a little later). Only pipes.
+#define PB_LIVE_KEEP_MS 60
+#define PB_LIVE_TRIM_SLACK_MS 40
+#define PB_LIVE_TRIM_WINDOW_MS 2000
+static struct timespec pb_live_trim_until;
+static uint64_t pb_live_trim_total_ms;
+static uint64_t pb_input_buffered_ms(void);
+static void pb_live_trim(const char *why);
 // Timer resolution
 static struct timespec player_timer_res;
 
@@ -1560,11 +1578,12 @@ playback_cb(int fd, short what, void *arg)
         {
           DPRINTF(E_LOG, L_PLAYER,
             "AI event=timer_health burst_events=%" PRIu64 " max_raw_ticks=%" PRIu64
-            " frames_deferred=%" PRIu64 " debt_ms=%" PRIu64 " debt_peak_ms=%" PRIu64 " clock=%s\n",
+            " frames_deferred=%" PRIu64 " debt_ms=%" PRIu64 " debt_peak_ms=%" PRIu64 " clock=%s input_ms=%" PRIu64 "\n",
             pb_tick_window_bursts, pb_tick_window_max_raw,
             pb_tick_window_frames_smoothed, pb_tick_debt_ns / 1000000ULL,
             pb_tick_window_debt_peak_ns / 1000000ULL,
-            pb_session.pts.tv_sec == 0 ? "unanchored" : "anchored");
+            pb_session.pts.tv_sec == 0 ? "unanchored" : "anchored",
+            pb_input_buffered_ms());
           pb_tick_health_last = health_now;
           pb_tick_window_max_raw = 0;
           pb_tick_window_bursts = 0;
@@ -1610,6 +1629,9 @@ playback_cb(int fd, short what, void *arg)
 #ifdef DEBUG_PLAYER
   session_dump(true);
 #endif
+
+  // DALI patch: see PB_LIVE_KEEP_MS.
+  pb_live_trim("settle");
 
   // The pessimistic approach: Assume you won't get anything, then anything that
   // comes your way is a positive surprise.
@@ -2052,6 +2074,74 @@ player_pmap(void *p)
 
 /* ------------------------- Internal playback routines --------------------- */
 
+static bool
+pb_source_is_pipe(void)
+{
+  return pb_session.reading_now && pb_session.reading_now->data_kind == DATA_KIND_PIPE;
+}
+
+// The quality is only known once the player has read the input's first
+// quality marker, so a fresh start trims from its second tick on.
+static bool
+pb_source_is_live_pipe(void)
+{
+  return pb_source_is_pipe()
+    && pb_session.quality.sample_rate > 0 && pb_session.quality.channels > 0
+    && pb_session.quality.bits_per_sample > 0;
+}
+
+static uint64_t
+pb_input_buffered_ms(void)
+{
+  size_t per_sec;
+
+  if (!pb_source_is_live_pipe())
+    return 0;
+  per_sec = STOB((size_t)pb_session.quality.sample_rate, pb_session.quality.bits_per_sample, pb_session.quality.channels);
+  return per_sec ? (uint64_t)input_buffered_bytes() * 1000 / per_sec : 0;
+}
+
+// See PB_LIVE_KEEP_MS. Called on the player thread only.
+static void
+pb_live_trim(const char *why)
+{
+  struct timespec now;
+  size_t per_sec;
+  size_t frame;
+  size_t keep;
+  size_t dropped;
+  uint64_t dropped_ms;
+
+  if (pb_live_trim_until.tv_sec == 0 || !pb_source_is_pipe())
+    return;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 || timespec_cmp(now, pb_live_trim_until) > 0)
+    {
+      if (pb_live_trim_total_ms > 0)
+	DPRINTF(E_LOG, L_PLAYER, "AI event=live_trim_done dropped_ms=%" PRIu64 " input_ms=%" PRIu64 "\n",
+	  pb_live_trim_total_ms, pb_input_buffered_ms());
+      pb_live_trim_until.tv_sec = 0;
+      pb_live_trim_until.tv_nsec = 0;
+      pb_live_trim_total_ms = 0;
+      return;
+    }
+  if (!pb_source_is_live_pipe())
+    return;
+
+  per_sec = STOB((size_t)pb_session.quality.sample_rate, pb_session.quality.bits_per_sample, pb_session.quality.channels);
+  frame = STOB(1, pb_session.quality.bits_per_sample, pb_session.quality.channels);
+  keep = per_sec * PB_LIVE_KEEP_MS / 1000;
+  if (input_buffered_bytes() <= keep + per_sec * PB_LIVE_TRIM_SLACK_MS / 1000)
+    return;
+
+  dropped = input_drop_oldest(keep, frame);
+  if (dropped == 0)
+    return;
+  dropped_ms = (uint64_t)dropped * 1000 / per_sec;
+  pb_live_trim_total_ms += dropped_ms;
+  DPRINTF(E_LOG, L_PLAYER, "AI event=live_trim why=%s dropped_ms=%" PRIu64 " input_ms=%" PRIu64 "\n",
+    why, dropped_ms, pb_input_buffered_ms());
+}
+
 static int
 pb_timer_start(void)
 {
@@ -2069,6 +2159,18 @@ pb_timer_start(void)
   pb_tick_last.tv_sec = 0;
   pb_tick_last.tv_nsec = 0;
   pb_tick_debt_ns = 0;
+
+  // DALI patch: see PB_LIVE_KEEP_MS.
+  if (pb_source_is_pipe() && clock_gettime(CLOCK_MONOTONIC, &pb_live_trim_until) == 0)
+    {
+      struct timespec window = { PB_LIVE_TRIM_WINDOW_MS / 1000, (PB_LIVE_TRIM_WINDOW_MS % 1000) * 1000000L };
+      pb_live_trim_until = timespec_add(pb_live_trim_until, window);
+      pb_live_trim_total_ms = 0;
+      // No trim here: after an underrun suspend this runs while the input
+      // thread holds the input buffer lock and waits for us (buffer_full_cb ->
+      // player_playback_start), so touching the buffer deadlocks both threads
+      // and the engine stops answering. The first tick trims instead.
+    }
 
 #ifdef HAVE_TIMERFD
   ret = event_add(pb_timer_ev, NULL);
@@ -2946,6 +3048,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
   spk->relvol = device->relvol;
   spk->absvol = device->volume;
   spk->offset_ms = device->offset_ms;
+  spk->channel_mix = device->channel_mix;
+  spk->rear_direct = outputs_rear_direct;
 
   spk->supported_formats = device->supported_formats;
   // Devices supporting more than one format should at least have default_format set
@@ -3314,6 +3418,50 @@ speaker_format_set(void *arg, int *retval)
 
  error:
   DPRINTF(E_LOG, L_PLAYER, "Error setting format '%s', device unknown or format unsupported\n", media_format_to_string(param->format));
+  *retval = -1;
+  return COMMAND_END;
+}
+
+// Runs on the player thread, the same thread that mixes the rear streams.
+static enum command_state
+rear_direct_set(void *arg, int *retval)
+{
+  struct speaker_attr_param *param = arg;
+
+  outputs_rear_direct = param->rear_direct;
+  *retval = 0;
+  return COMMAND_END;
+}
+
+static enum command_state
+speaker_channel_mix_set(void *arg, int *retval)
+{
+  struct speaker_attr_param *param = arg;
+  struct output_device *device;
+
+  if (param->channel_mix < 0 || param->channel_mix > 2)
+    goto error;
+
+  device = outputs_device_get(param->spk_id);
+  if (!device)
+    goto error;
+
+  // Read when the speaker's AirPlay session is set up, so a running session
+  // keeps its mix until it is restarted (same rule as offset_ms).
+  device->channel_mix = param->channel_mix;
+
+  if (player_state == PLAY_PAUSED)
+    *retval = outputs_device_stop(device, device_shutdown_cb);
+  else
+    *retval = 0;
+
+  if (*retval > 0)
+    return COMMAND_PENDING; // async
+
+  return COMMAND_END;
+
+ error:
+  DPRINTF(E_LOG, L_PLAYER, "Error setting channel_mix %d\n", param->channel_mix);
   *retval = -1;
   return COMMAND_END;
 }
@@ -4059,6 +4207,27 @@ player_speaker_format_set(uint64_t id, enum media_format format)
   param.format = format;
 
   return commands_exec_sync(cmdbase, speaker_format_set, speaker_generic_bh, &param);
+}
+
+int
+player_rear_direct_set(bool direct)
+{
+  struct speaker_attr_param param;
+
+  param.rear_direct = direct;
+
+  return commands_exec_sync(cmdbase, rear_direct_set, NULL, &param);
+}
+
+int
+player_speaker_channel_mix_set(uint64_t id, int channel_mix)
+{
+  struct speaker_attr_param param;
+
+  param.spk_id = id;
+  param.channel_mix = channel_mix;
+
+  return commands_exec_sync(cmdbase, speaker_channel_mix_set, speaker_generic_bh, &param);
 }
 
 int

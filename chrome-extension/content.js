@@ -54,8 +54,8 @@
   // Bump BUILD on every edit. The service worker prints version + build on
   // startup (chrome://extensions -> "service worker"); that line is the only
   // way to confirm which code Chrome actually has loaded.
-  const VERSION = '1.2.7';
-  const BUILD = '2026-11-28.a';
+  const VERSION = '1.2.11';
+  const BUILD = '2026-12-03.b';
 
   if (typeof chrome === 'undefined' || !chrome.runtime) return;
 
@@ -84,10 +84,18 @@
   const MIN_ENGAGE_DELAY = 60;
 
   // Decoded frames are the only real memory cost. Budget, not frame count:
-  // a 1280x720 bitmap is 3.7 MB, so 256 MB is ~70 frames at that size.
-  const MAX_BUFFER_BYTES = 256 * 1024 * 1024;
-  // Never capture wider than this, however big the video is.
-  const MAX_CAPTURE_WIDTH = 1280;
+  // a 1920x1080 bitmap is 8.3 MB, so 512 MB holds ~64 frames and 640 MB holds
+  // ~78 frames (a full 1.0–1.2 s delay at 1080p60 without shrinking below
+  // native 1080p and triggering software resize readback).
+  const MAX_BUFFER_BYTES = (typeof navigator !== 'undefined' && navigator.deviceMemory >= 8)
+    ? 640 * 1024 * 1024 : 512 * 1024 * 1024;
+  // Never capture wider than this, however big the video is. 1280 (before
+  // 1.2.9) showed every 1080p rendition as 720p on a Retina screen.
+  const MAX_CAPTURE_WIDTH = 1920;
+  // When memory is short, resolution gives way before frame rate does, down to
+  // this width: a 2x lecture delivers 60 frames a second and skipping every
+  // other one stutters, while 1280 still looks sharp at normal player sizes.
+  const MIN_SHARP_WIDTH = 1280;
   // Preferred capture rate. Lowered automatically if the byte budget cannot
   // hold `delay x fps` frames — dropping frame rate is far less bad than
   // silently shortening the delay.
@@ -103,6 +111,7 @@
   // Presenting, playing, decoding, but nothing reaching the screen for this
   // long -> rebuild the pipeline rather than sit on a frozen canvas.
   const SELF_HEAL_MS = 1500;
+  const RECENT_MEDIA_PROGRESS_MS = 1200;
   // ...and if rebuilding doesn't help this many times, hand the video back for
   // good rather than flapping forever.
   const MAX_REBUILDS = 3;
@@ -141,6 +150,18 @@
   // pause event). The canvas would sit on a frozen frame, so hand the real
   // video back; a fresh delay is taken when frames resume.
   const STALL_RELEASE_MS = 4000;
+  // Players that loop in script instead of with the loop attribute (Instagram
+  // Reels) let the clip END, then call play(), which seeks back to 0. On the
+  // live site that is pause + ended, then seeking/play ~2 ms later. The room
+  // is still playing the clip's last `delay` of sound, so the delayed picture
+  // must keep running across the wrap instead of cutting out and freezing on
+  // the new first frame. An end is held this long for the restart; a clip
+  // that really ended is then handed back exactly as before.
+  const END_RESTART_MS = 250;
+  // How close to the end a pause has to be to count as the clip ending, and
+  // how close to the start the restart has to land.
+  const END_EDGE_S = 0.1;
+  const RESTART_EDGE_S = 0.25;
   // A SHORTER delay glides in at this rate (ms of delay per ms), the mirror of
   // the ramp-in: the picture runs 1.5x for a moment instead of jumping ahead.
   const GLIDE_DOWN_RATE = 0.5;
@@ -492,6 +513,7 @@
       this.lastPresentAt = 0;
       this.armedAt = 0;
       this.lastMediaTime = -1;
+      this.lastMediaProgressAt = -Infinity;
       this.lastHealthMediaTime = video.currentTime;
       this.lastTimeSeen = -1;
       this.stallSince = 0;
@@ -511,6 +533,9 @@
       this.freshPending = false; // next arm() follows a source/seek/stall discontinuity
       this.frozenTime = -1;
       this.frozenSince = 0;
+      // Set while an ended clip waits END_RESTART_MS for a scripted loop.
+      this.endHoldUntil = 0;
+      this.endHoldTimer = 0;
       // Ramp state: `eff` is the delay actually being presented with, which
       // walks up to activeDelayMs() at `rampRate` ms per ms instead of jumping.
       this.eff = 0;
@@ -519,6 +544,7 @@
       this.ramped = false;
       this.lastRect = null;
       this.lastDpr = 0;
+      this.lastGeoSyncAt = 0;
       this.objectFit = 'contain';
       this.savedVisibility = null;
       this.resizeObserver = null;
@@ -595,8 +621,9 @@
       // would keep the picture moving for another `delayMs` after the user
       // acted, which reads as a broken player. Drop everything and hand the
       // real <video> back this instant, so the frame on screen is the true one.
-      this.listen(v, 'pause', () => this.cutOut('pause'));
-      this.listen(v, 'ended', () => this.cutOut('ended'));
+      // ...except the END of a clip, which may be a scripted loop (onStop).
+      this.listen(v, 'pause', () => this.onStop('pause'));
+      this.listen(v, 'ended', () => this.onStop('ended'));
       // Source swap (SPA navigation, ad transitions): the decoded content is
       // genuinely gone, so buffered frames are meaningless.
       this.listen(v, 'emptied', () => this.cutOut('emptied'));
@@ -608,6 +635,8 @@
       this.listen(v, 'seeked', () => { markFresh(v); this.lastTimeSeen = v.currentTime; });
       this.listen(v, 'play', () => {
         markFresh(v);
+        // A scripted loop restarting from the top: the held end carries on.
+        if (this.endHoldUntil && !this.nearEnd()) this.endHoldDone();
         // Decoder startup can outlast FRESH_MS. Keep this restart pending
         // until its first captured frame, just as for a source replacement.
         if (!this.armed) this.freshPending = true;
@@ -654,6 +683,12 @@
     onSeek() {
       const v = this.video;
       markFresh(v);
+      // The restart of a held end (see onStop): play() on an ended clip seeks
+      // to the start. Same continuity as the native loop below.
+      if (this.endHoldUntil && v.currentTime <= Math.min(RESTART_EDGE_S, v.duration / 4)) {
+        if (!v.paused) this.endHoldDone();
+        return;
+      }
       // Chrome implements a native loop with seeking/seeked even though its
       // audio continues into the next cycle. Our frame timestamps are on the
       // monotonic display clock, so the previous cycle remains the correct
@@ -674,6 +709,52 @@
         return;
       }
       this.cutOut('seek');
+    }
+
+    // pause / ended. A pause in the middle is the user (or a swipe) and cuts
+    // out at once. At the very end it can be a scripted loop that restarts
+    // within milliseconds, so keep presenting the buffered end of the clip for
+    // END_RESTART_MS and only hand the picture back if nothing restarts it.
+    onStop(why) {
+      if (this.endHoldUntil) {         // already holding this end
+        if (performance.now() >= this.endHoldUntil) this.cutOut('ended');
+        return;
+      }
+      if (this.armed && this.nearEnd()) {
+        this.holdEnd();
+        return;
+      }
+      this.cutOut(why);
+    }
+
+    nearEnd() {
+      const v = this.video;
+      if (v.ended) return true;
+      const d = v.duration;
+      return typeof d === 'number' && isFinite(d) && d > 0 && d - v.currentTime <= END_EDGE_S;
+    }
+
+    holdEnd() {
+      if (this.endHoldUntil) return;   // pause and ended arrive together: one window
+      this.endHoldUntil = performance.now() + END_RESTART_MS;
+      this.endHoldTimer = setTimeout(() => {
+        this.endHoldTimer = 0;
+        if (!this.endHoldUntil || this.detached) return;
+        const v = this.video;
+        if (v.paused || v.ended) this.cutOut('ended');
+        else this.endHoldDone();
+      }, END_RESTART_MS);
+      log('end of clip: holding', END_RESTART_MS + 'ms for a scripted loop');
+    }
+
+    endHolding(now) {
+      return !!this.endHoldUntil && now < this.endHoldUntil;
+    }
+
+    endHoldDone() {
+      if (this.endHoldTimer) { clearTimeout(this.endHoldTimer); this.endHoldTimer = 0; }
+      if (this.endHoldUntil) log('scripted loop: delayed picture continues');
+      this.endHoldUntil = 0;
     }
 
     // Hide the real video and let the canvas take over. Only ever called once
@@ -734,6 +815,9 @@
       this.freshPending = false;
       this.frozenTime = -1;
       this.frozenSince = 0;
+      this.lastMediaTime = v.currentTime;
+      this.lastMediaProgressAt = -Infinity;
+      this.stallSince = 0;
       if (fresh) {
         this.eff = target;
         this.rampRate = 0;
@@ -798,6 +882,7 @@
     // video element back in the same tick.
     cutOut(why) {
       if (this.detached) return;
+      this.endHoldDone();
       const wasArmed = this.armed;
       // Audio restarts from a new point after these; the next arm is fresh.
       if (why === 'emptied' || why === 'loadstart' || why === 'seek' || why === 'stalled') {
@@ -856,6 +941,11 @@
       // Position against the real containing block. We never mutate the page's
       // own styles: forcing position:relative onto the video's parent could
       // re-anchor an absolutely-positioned video and shift layout.
+      // Reset to 'absolute' before reading offsetParent when visible: a
+      // display:none canvas during attach() falls back to 'fixed', and a
+      // position:fixed element always reports offsetParent === null, which
+      // would otherwise trap the overlay in fixed positioning forever.
+      if (this.armed && cs.position === 'fixed') cs.position = 'absolute';
       const op = this.canvas.offsetParent;
       let positioned = false;
       if (op) {
@@ -915,8 +1005,10 @@
       const v = this.video;
       const vw = v.videoWidth, vh = v.videoHeight;
       if (!vw || !vh) return;
-      const wantW = this.canvas ? this.canvas.width : vw;
-      let w = Math.min(vw, MAX_CAPTURE_WIDTH, Math.max(160, wantW));
+      // Keep native width for <=1080p whenever it fits the byte budget so
+      // capture stays on bare GPU-resident createImageBitmap(v) instead of
+      // forcing GPU->CPU resize readback on windowed players.
+      let w = Math.min(vw, MAX_CAPTURE_WIDTH);
       w = Math.max(2, Math.round(w / 2) * 2);
       let h = Math.max(2, Math.round((w * vh) / vw / 2) * 2);
       // Retain enough history for both the destination and the current delay.
@@ -934,8 +1026,25 @@
         w = Math.max(2, Math.floor(w * scale / 2) * 2);
         h = Math.max(2, Math.floor((w * vh / vw) / 2) * 2);
       }
+
+      // Frames only arrive at the decoded rate, which playbackRate multiplies
+      // (a 30 fps video at 2x decodes 60). Size the picture for that rate, not
+      // always 60: the bytes then buy resolution instead of empty slots.
+      this.plannedInterval = this.sourceFrameInterval;
+      // Snap to the next common rate (30 or 60): a capture limiter even a little
+      // under the decoded rate keeps only every other frame, which halves it.
+      const decodedFps = 1000 / Math.max(1000 / TARGET_FPS, this.sourceFrameInterval || 1000 / 30);
+      const sourceFps = decodedFps > 36 ? TARGET_FPS : 30;
+      const wantFrames = Math.ceil(delaySec * sourceFps) + headroom;
+      if (w * h * 4 * wantFrames > MAX_BUFFER_BYTES && w > MIN_SHARP_WIDTH) {
+        const scale = Math.max(MIN_SHARP_WIDTH / w, Math.sqrt(MAX_BUFFER_BYTES / wantFrames / (w * h * 4)));
+        w = Math.max(2, Math.floor(w * scale / 2) * 2);
+        h = Math.max(2, Math.floor((w * vh / vw) / 2) * 2);
+      }
       const bytes = w * h * 4;
 
+      // The limiter itself stays at TARGET_FPS so an estimate that lags a speed
+      // change never drops decoded frames; the re-plan follows within a second.
       let fps = TARGET_FPS;
       const affordable = Math.floor(MAX_BUFFER_BYTES / bytes);
       if (affordable < delaySec * fps + headroom) {
@@ -988,7 +1097,7 @@
       // Playback stopped: capture nothing, and make sure we are not still
       // presenting stale frames (belt and braces for the event listeners).
       if (v.paused || v.ended) {
-        if (this.armed) this.cutOut('stopped');
+        if (this.armed && !this.endHolding(performance.now())) this.onStop('stopped');
         return;
       }
       // Mid-seek the element may still be showing pre-seek frames; grabbing one
@@ -1012,11 +1121,18 @@
       const decodedInterval = stamp - this.lastDecodedStamp;
       if (this.lastDecodedStamp && decodedInterval >= 8 && decodedInterval <= 100) {
         this.sourceFrameInterval += (decodedInterval - this.sourceFrameInterval) * 0.2;
+        // Speed changes move the decoded rate: re-plan once it has settled
+        // somewhere new, so 2x gets every frame and 1x gives the memory back.
+        const planned = this.plannedInterval || this.sourceFrameInterval;
+        if (Math.abs(this.sourceFrameInterval - planned) > planned * 0.2) this.planCapture();
       }
       this.lastDecodedStamp = stamp;
       // Use the frame timestamp so callback scheduling jitter does not drop
-      // alternating decoded frames from an otherwise smooth video.
-      if (stamp - this.lastCaptureTime < (1000 / this.capFps) - 2) return;
+      // alternating decoded frames from an otherwise smooth video. When not
+      // rate-limiting (capFps >= TARGET_FPS), accept every decoded frame and
+      // guard only against duplicate callbacks (<4 ms apart).
+      const minGap = this.capFps >= TARGET_FPS ? 4 : (1000 / this.capFps) - 2;
+      if (stamp - this.lastCaptureTime < minGap) return;
       // Don't queue captures faster than they complete. Checked before the rate
       // limiter is armed, so the next callback retries immediately.
       if (this.inflight >= 3) return;
@@ -1026,7 +1142,7 @@
       let promise;
       try {
         promise = (v.videoWidth > this.capW)
-          ? createImageBitmap(v, { resizeWidth: this.capW, resizeHeight: this.capH, resizeQuality: 'medium' })
+          ? createImageBitmap(v, { resizeWidth: this.capW, resizeHeight: this.capH, resizeQuality: 'low' })
           : createImageBitmap(v);
       } catch (e) {
         this.onCaptureError(e);
@@ -1116,20 +1232,27 @@
         if (v.paused || v.ended) this.drawSuspended = true;
         return;
       }
-      // Playback stopped between callbacks — cut out in this very tick.
-      if (v.paused || v.ended) {
-        this.cutOut('stopped');
-        return;
+      // Playback stopped between callbacks — cut out in this very tick, unless
+      // a clip's end is being held for its scripted loop: then the buffered
+      // end of the clip keeps playing out, exactly as the room hears it.
+      // `ended` turns true a task BEFORE pause/ended are dispatched, so this
+      // tick may be the first to see the end: onStop holds it as well.
+      if ((v.paused || v.ended) && !this.endHolding(performance.now())) {
+        this.onStop('stopped');
+        if (!this.armed) return;
       }
       // The tab went away between callbacks (or the video left the document).
       if (!pageVisible()) { this.cutOut('hidden'); return; }
       if (!v.isConnected) { this.cutOut('removed'); return; }
 
-      // Track the video's box every frame: sites animate players (theater
-      // mode, fullscreen transitions, responsive layouts) without firing any
-      // event we could listen for.
-      this.syncGeometry(false);
       const now = performance.now();
+      // Track the video's box without forcing a synchronous layout reflow on
+      // every 60-120 Hz animation frame: ResizeObserver/scroll/resize handle
+      // instant updates, and a 250 ms fallback catches unannounced CSS animations.
+      if (now - this.lastGeoSyncAt >= 250) {
+        this.lastGeoSyncAt = now;
+        this.syncGeometry(false);
+      }
       if (!v.seeking) this.lastTimeSeen = v.currentTime;
       if (this.watchdog(now)) return;
 
@@ -1184,11 +1307,19 @@
       if (!this.armed || v.paused || v.ended || v.seeking || v.readyState < 3) {
         this.stallSince = 0;
         this.lastMediaTime = v.currentTime;
+        this.lastMediaProgressAt = -Infinity;
         return false;
       }
-      const moving = v.currentTime !== this.lastMediaTime;
-      this.lastMediaTime = v.currentTime;
-      if (!moving) { this.stallSince = 0; return false; }   // buffering: audio stalls too
+      // currentTime can be quantized while rAF draws more often than the
+      // source decodes. Only sustained lack of progress resets the watchdog.
+      if (v.currentTime !== this.lastMediaTime) {
+        this.lastMediaTime = v.currentTime;
+        this.lastMediaProgressAt = now;
+      }
+      if (now - this.lastMediaProgressAt > RECENT_MEDIA_PROGRESS_MS) {
+        this.stallSince = 0;
+        return false;
+      }
 
       // While the buffer is filling (a fresh start holds one frame for the
       // whole delay, by design) nothing is expected to be presented yet.
@@ -1237,7 +1368,9 @@
         dw = sw * scale; dh = sh * scale;
       }
       const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
-      ctx.clearRect(0, 0, cw, ch);
+      if (dx > 0.5 || dy > 0.5 || dw < cw - 1 || dh < ch - 1) {
+        ctx.clearRect(0, 0, cw, ch);
+      }
       try {
         ctx.drawImage(src, dx, dy, dw, dh);
       } catch (e) {
@@ -1267,6 +1400,7 @@
       if (this.detached) return;
       this.detached = true;
       this.gen++;
+      this.endHoldDone();
 
       if (this.vfcId && typeof this.video.cancelVideoFrameCallback === 'function') {
         try { this.video.cancelVideoFrameCallback(this.vfcId); } catch (e) { /* ignore */ }
@@ -1679,16 +1813,6 @@
     // some other tab silences the room on top of it.
     if (best.any || anyPlayingMedia()) startTicking(); else stopTicking();
 
-    // Reels keep replacing and looping short sources. Leave Instagram's
-    // picture alone, but keep the heartbeat above so its audio still prevents
-    // an unrelated paused browser tab from cutting the room.
-    const host = location.hostname.toLowerCase().replace(/\.$/, '');
-    if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
-      detachPipeline();
-      S.reason = 'site-bypass';
-      return;
-    }
-
     if (!best.video) {
       detachPipeline();
       S.reason = 'no-video';
@@ -1907,15 +2031,21 @@
     pruneShadowRoots();
   }
 
+  function nodeMayContainVideo(n) {
+    if (!n || n.nodeType !== 1) return false;
+    const tag = n.nodeName;
+    if (tag === 'VIDEO' || tag === 'MUX-PLAYER' || tag === 'MUX-VIDEO' || n.shadowRoot) return true;
+    if (n.querySelector && n.querySelector('video, mux-player, mux-video')) return true;
+    return false;
+  }
+
   function mutationTouchesVideo(mutations) {
     for (const m of mutations) {
       for (const n of m.addedNodes) {
-        if (n.nodeName === 'VIDEO') return true;
-        if (n.nodeType === 1 && n.querySelector && n.querySelector('video')) return true;
+        if (nodeMayContainVideo(n)) return true;
       }
       for (const n of m.removedNodes) {
-        if (n.nodeName === 'VIDEO') return true;
-        if (n.nodeType === 1 && n.querySelector && n.querySelector('video')) return true;
+        if (nodeMayContainVideo(n)) return true;
       }
     }
     return false;

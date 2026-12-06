@@ -56,7 +56,7 @@ System-master attenuation is applied to captured PCM and reaches the listener af
 
 Before a public Mac release, test the candidate on real receivers across low, medium, and high master levels, mute/unmute, rapid controls, source pause/resume, receiver loss/rejoin, long playback, sleep/wake, and network changes. Confirm sound at each receiver rather than relying on selected/connected status or packet-send counters. Measure any hardware calibration separately from the command-level volume policy.
 
-Live video testing must cover YouTube and Shorts, TikTok feed/source changes, and Instagram audio reporting with its picture-delay bypass. Verify app and extension stop/restart and updates while pages remain open.
+Live video testing must cover YouTube and Shorts, TikTok feed/source changes, and Instagram Reels delayed picture across loops and swipes. Verify app and extension stop/restart and updates while pages remain open.
 
 Build and verify the exact bundled engine source and nested library architecture. Developer ID signing, notarization, final archive verification, Chrome Web Store distribution, and download/install/update on a clean Mac are separate release gates. See [release requirements](../releasing.md). Hosted CI is still inactive until a maintainer copies `docs/ci/ci.yml` into `.github/workflows/ci.yml` with the required workflow permission.
 
