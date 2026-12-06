@@ -40,6 +40,12 @@ struct DALIApp: App {
             }
         }
 
+        // The optional Apple-managed AirPlay sender: speakers and status. ⌥⌘A.
+        Window("Apple AirPlay", id: "apple-test") {
+            AppleSenderView()
+        }
+        .windowResizability(.contentSize)
+
         Window("DALI setup", id: "setup") {
             OnboardingGuide(session: session)
                 .background(WindowConfigurator())
@@ -60,44 +66,6 @@ struct DALIApp: App {
         } label: {
             Image(systemName: session.store?.phase.isOn == true ? "hifispeaker.2.fill" : "hifispeaker.2")
         }
-    }
-}
-
-@MainActor
-@Observable
-final class DALIApplicationSession {
-    static let shared = DALIApplicationSession()
-
-    let onboarding: OnboardingState
-    private(set) var store: DALIStore?
-
-    private init() {
-        let defaults = UserDefaults.standard
-        let persisted = defaults.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.fortun8te.dali") ?? [:]
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        let engine = support.appendingPathComponent("DALI/engine")
-        onboarding = OnboardingState(defaults: defaults, persisted: persisted,
-                                     engineExists: FileManager.default.fileExists(atPath: engine.path))
-        // Only a previously requested managed extension copy is updated.
-        // Existing unpacked installs in other folders are left where they are.
-        // Off the main thread: it compares and copies files, and launch is
-        // when the window is trying to appear.
-        Task.detached(priority: .utility) {
-            do { try ExtensionInstaller.updateExistingInstall() }
-            catch { NSLog("DALI browser extension update: %@", error.localizedDescription) }
-        }
-        if !onboarding.isPresented { ensureStore() }
-    }
-
-    func ensureStore() {
-        guard store == nil else { return }
-        store = DALIStore()
-    }
-
-    func completeSetup() {
-        onboarding.complete()
-        ensureStore()
     }
 }
 
@@ -164,17 +132,24 @@ private struct SetupMenuBarPanel: View {
 private struct MenuBarPanel: View {
     @Environment(DALIStore.self) private var store
     @Environment(\.openWindow) private var openWindow
+    private var apple: AppleSender { .shared }
 
     var body: some View {
         Group {
-            Text(store.roomChrome.menuLabel)
+            Text(apple.isSelected ? "Apple AirPlay · \(apple.statusText)" : store.roomChrome.menuLabel)
                 .lineLimit(2)
         }
         Divider()
-        Button(verb) { store.bigButtonTapped() }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
-            .disabled(isError)
-        if isError {
+        Button(apple.isSelected ? apple.primaryVerb : verb) {
+            if apple.isSelected {
+                apple.primaryTapped { openWindow(id: "apple-test") }
+            } else {
+                store.bigButtonTapped()
+            }
+        }
+        .keyboardShortcut("s", modifiers: [.command, .shift])
+        .disabled(apple.isSelected ? apple.phase == .starting : isError)
+        if isError && !apple.isSelected {
             Button("Try again") { store.retryAfterError() }
         }
         Button("Open DALI") {

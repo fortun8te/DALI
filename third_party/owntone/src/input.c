@@ -846,6 +846,69 @@ input_read(void *data, size_t size, short *flag, void **flagdata)
   return len;
 }
 
+// DALI patch: see input.h. Drops only across sync markers, which are a
+// once-per-second clock hint the next marker repeats; any other marker (a
+// quality change, EOF, metadata) ends the drop so the player still sees it.
+size_t
+input_buffered_bytes(void)
+{
+  size_t len;
+
+  pthread_mutex_lock(&input_buffer.mutex);
+  len = evbuffer_get_length(input_buffer.evbuf);
+  pthread_mutex_unlock(&input_buffer.mutex);
+
+  return len;
+}
+
+size_t
+input_drop_oldest(size_t keep_bytes, size_t frame_bytes)
+{
+  struct marker *marker;
+  size_t len;
+  size_t drop;
+  size_t limit;
+
+  if (frame_bytes == 0)
+    return 0;
+
+  pthread_mutex_lock(&input_buffer.mutex);
+
+  len = evbuffer_get_length(input_buffer.evbuf);
+  drop = len > keep_bytes ? len - keep_bytes : 0;
+
+  // Leading sync markers go with the audio they mark.
+  for (marker = input_buffer.marker_tail; marker && drop > 0; marker = input_buffer.marker_tail)
+    {
+      if (marker->pos > input_buffer.bytes_read + drop)
+	break;
+      if (marker->flag != INPUT_FLAG_SYNC)
+	{
+	  drop = marker->pos > input_buffer.bytes_read ? marker->pos - input_buffer.bytes_read : 0;
+	  break;
+	}
+      input_buffer.marker_tail = marker->prev;
+      marker_free(marker);
+    }
+
+  // Never split a frame; a misaligned read would swap channels and bytes.
+  drop -= drop % frame_bytes;
+  limit = len - (len % frame_bytes);
+  if (drop > limit)
+    drop = limit;
+
+  if (drop > 0)
+    {
+      evbuffer_drain(input_buffer.evbuf, drop);
+      input_buffer.bytes_read += drop;
+    }
+
+  pthread_cond_signal(&input_buffer.cond);
+  pthread_mutex_unlock(&input_buffer.mutex);
+
+  return drop;
+}
+
 void
 input_buffer_full_cb(input_cb cb)
 {

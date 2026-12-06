@@ -1,763 +1,5 @@
-diff --git a/build-aux/config.rpath b/build-aux/config.rpath
-old mode 100644
-new mode 100755
-index e69de29..58870bd
---- a/build-aux/config.rpath
-+++ b/build-aux/config.rpath
-@@ -0,0 +1,751 @@
-+#! /bin/sh
-+# Output a system dependent set of variables, describing how to set the
-+# run time search path of shared libraries in a binary (executable or
-+# shared library).
-+#
-+#   Copyright 1996-2024 Free Software Foundation, Inc.
-+#   Taken from GNU libtool, 2001
-+#   Originally by Gordon Matzigkeit <gord@gnu.ai.mit.edu>, 1996
-+#
-+#   This file is free software; the Free Software Foundation gives
-+#   unlimited permission to copy and/or distribute it, with or without
-+#   modifications, as long as this notice is preserved.
-+
-+# Known limitations:
-+# - On IRIX 6.5 with CC="cc", the run time search patch must not be longer
-+#   than 256 bytes, otherwise the compiler driver will dump core. The only
-+#   known workaround is to choose shorter directory names for the build
-+#   directory and/or the installation directory.
-+
-+# func_usage
-+# outputs to stdout the --help usage message.
-+func_usage ()
-+{
-+  echo "\
-+Usage: config.rpath [OPTION] HOST
-+
-+Prints shell variable assignments that describe how to hardcode a directory
-+for the lookup of shared libraries into a binary (executable or shared library).
-+
-+The first argument passed to this file is the canonical host specification,
-+   CPU_TYPE-MANUFACTURER-OPERATING_SYSTEM
-+or
-+   CPU_TYPE-MANUFACTURER-KERNEL-OPERATING_SYSTEM
-+
-+The environment variables CC, GCC, LDFLAGS, LD, with_gnu_ld
-+should be set by the caller.
-+
-+The set of defined variables is at the end of this script.
-+
-+Options:
-+      --help           print this help and exit
-+      --version        print version information and exit
-+
-+Send patches and bug reports to <bug-gnulib@gnu.org>."
-+}
-+
-+# func_version
-+# outputs to stdout the --version message.
-+func_version ()
-+{
-+  echo "config.rpath (GNU gnulib, module havelib)"
-+  echo "Copyright (C) 2024 Free Software Foundation, Inc.
-+License: All-Permissive.
-+This is free software: you are free to change and redistribute it.
-+There is NO WARRANTY, to the extent permitted by law."
-+  echo
-+  printf 'Written by %s.\n' "Bruno Haible"
-+}
-+
-+# func_fatal_error message
-+# outputs to stderr a fatal error message, and terminates the program.
-+func_fatal_error ()
-+{
-+  echo "config.rpath: *** $1" 1>&2
-+  echo "config.rpath: *** Stop." 1>&2
-+  exit 1
-+}
-+
-+# Command-line option processing.
-+while test $# -gt 0; do
-+  case "$1" in
-+    --help | --hel | --he | --h )
-+      func_usage
-+      exit 0 ;;
-+   --version | --versio | --versi | --vers | --ver | --ve | --v )
-+      func_version
-+      exit 0 ;;
-+    -- )      # Stop option processing
-+      shift; break ;;
-+    -* )
-+      func_fatal_error "unrecognized option: $1"
-+      ;;
-+    * )
-+      break ;;
-+  esac
-+done
-+
-+if test $# -gt 1; then
-+  func_fatal_error "too many arguments"
-+fi
-+if test $# -lt 1; then
-+  func_fatal_error "too few arguments"
-+fi
-+
-+# All known linkers require a '.a' archive for static linking (except MSVC,
-+# which needs '.lib').
-+libext=a
-+shrext=.so
-+
-+host="$1"
-+host_cpu=`echo "$host" | sed 's/^\([^-]*\)-\([^-]*\)-\(.*\)$/\1/'`
-+host_vendor=`echo "$host" | sed 's/^\([^-]*\)-\([^-]*\)-\(.*\)$/\2/'`
-+host_os=`echo "$host" | sed 's/^\([^-]*\)-\([^-]*\)-\(.*\)$/\3/'`
-+
-+# Code taken from libtool.m4's _LT_CC_BASENAME.
-+
-+for cc_temp in $CC""; do
-+  case $cc_temp in
-+    compile | *[\\/]compile | ccache | *[\\/]ccache ) ;;
-+    distcc | *[\\/]distcc | purify | *[\\/]purify ) ;;
-+    \-*) ;;
-+    *) break;;
-+  esac
-+done
-+cc_basename=`echo "$cc_temp" | sed -e 's%^.*/%%'`
-+
-+# Code taken from libtool.m4's _LT_COMPILER_PIC.
-+
-+wl=
-+if test "$GCC" = yes; then
-+  wl='-Wl,'
-+else
-+  case "$host_os" in
-+    aix*)
-+      wl='-Wl,'
-+      ;;
-+    mingw* | cygwin* | pw32* | os2* | cegcc*)
-+      ;;
-+    hpux9* | hpux10* | hpux11*)
-+      wl='-Wl,'
-+      ;;
-+    irix5* | irix6* | nonstopux*)
-+      wl='-Wl,'
-+      ;;
-+    linux* | k*bsd*-gnu | kopensolaris*-gnu)
-+      case $cc_basename in
-+        ecc*)
-+          wl='-Wl,'
-+          ;;
-+        icc* | ifort*)
-+          wl='-Wl,'
-+          ;;
-+        lf95*)
-+          wl='-Wl,'
-+          ;;
-+        nagfor*)
-+          wl='-Wl,-Wl,,'
-+          ;;
-+        pgcc* | pgf77* | pgf90* | pgf95* | pgfortran*)
-+          wl='-Wl,'
-+          ;;
-+        ccc*)
-+          wl='-Wl,'
-+          ;;
-+        xl* | bgxl* | bgf* | mpixl*)
-+          wl='-Wl,'
-+          ;;
-+        como)
-+          wl='-lopt='
-+          ;;
-+        *)
-+          case `$CC -V 2>&1 | sed 5q` in
-+            *Sun\ F* | *Sun*Fortran*)
-+              wl=
-+              ;;
-+            *Sun\ C*)
-+              wl='-Wl,'
-+              ;;
-+          esac
-+          ;;
-+      esac
-+      ;;
-+    newsos6)
-+      ;;
-+    *nto* | *qnx*)
-+      ;;
-+    osf3* | osf4* | osf5*)
-+      wl='-Wl,'
-+      ;;
-+    rdos*)
-+      ;;
-+    solaris*)
-+      case $cc_basename in
-+        f77* | f90* | f95* | sunf77* | sunf90* | sunf95*)
-+          wl='-Qoption ld '
-+          ;;
-+        *)
-+          wl='-Wl,'
-+          ;;
-+      esac
-+      ;;
-+    sunos4*)
-+      wl='-Qoption ld '
-+      ;;
-+    sysv4 | sysv4.2uw2* | sysv4.3*)
-+      wl='-Wl,'
-+      ;;
-+    sysv4*MP*)
-+      ;;
-+    sysv5* | unixware* | sco3.2v5* | sco5v6* | OpenUNIX*)
-+      wl='-Wl,'
-+      ;;
-+    unicos*)
-+      wl='-Wl,'
-+      ;;
-+    uts4*)
-+      ;;
-+  esac
-+fi
-+
-+# Code taken from libtool.m4's _LT_LINKER_SHLIBS.
-+
-+hardcode_libdir_flag_spec=
-+hardcode_libdir_separator=
-+hardcode_direct=no
-+hardcode_minus_L=no
-+
-+case "$host_os" in
-+  cygwin* | mingw* | pw32* | cegcc*)
-+    # FIXME: the MSVC++ port hasn't been tested in a loooong time
-+    # When not using gcc, we currently assume that we are using
-+    # Microsoft Visual C++.
-+    if test "$GCC" != yes; then
-+      with_gnu_ld=no
-+    fi
-+    ;;
-+  interix*)
-+    # we just hope/assume this is gcc and not c89 (= MSVC++)
-+    with_gnu_ld=yes
-+    ;;
-+  openbsd*)
-+    with_gnu_ld=no
-+    ;;
-+esac
-+
-+ld_shlibs=yes
-+if test "$with_gnu_ld" = yes; then
-+  # Set some defaults for GNU ld with shared library support. These
-+  # are reset later if shared libraries are not supported. Putting them
-+  # here allows them to be overridden if necessary.
-+  # Unlike libtool, we use -rpath here, not --rpath, since the documented
-+  # option of GNU ld is called -rpath, not --rpath.
-+  hardcode_libdir_flag_spec='${wl}-rpath ${wl}$libdir'
-+  case "$host_os" in
-+    aix[3-9]*)
-+      # On AIX/PPC, the GNU linker is very broken
-+      if test "$host_cpu" != ia64; then
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    amigaos*)
-+      case "$host_cpu" in
-+        powerpc)
-+          ;;
-+        m68k)
-+          hardcode_libdir_flag_spec='-L$libdir'
-+          hardcode_minus_L=yes
-+          ;;
-+      esac
-+      ;;
-+    beos*)
-+      if $LD --help 2>&1 | grep ': supported targets:.* elf' > /dev/null; then
-+        :
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    cygwin* | mingw* | pw32* | cegcc*)
-+      # hardcode_libdir_flag_spec is actually meaningless, as there is
-+      # no search path for DLLs.
-+      hardcode_libdir_flag_spec='-L$libdir'
-+      if $LD --help 2>&1 | grep 'auto-import' > /dev/null; then
-+        :
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    haiku*)
-+      ;;
-+    interix[3-9]*)
-+      hardcode_direct=no
-+      hardcode_libdir_flag_spec='${wl}-rpath,$libdir'
-+      ;;
-+    gnu* | linux* | tpf* | k*bsd*-gnu | kopensolaris*-gnu)
-+      if $LD --help 2>&1 | grep ': supported targets:.* elf' > /dev/null; then
-+        :
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    netbsd*)
-+      ;;
-+    solaris*)
-+      if $LD -v 2>&1 | grep 'BFD 2\.8' > /dev/null; then
-+        ld_shlibs=no
-+      elif $LD --help 2>&1 | grep ': supported targets:.* elf' > /dev/null; then
-+        :
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    sysv5* | sco3.2v5* | sco5v6* | unixware* | OpenUNIX*)
-+      case `$LD -v 2>&1` in
-+        *\ [01].* | *\ 2.[0-9].* | *\ 2.1[0-5].*)
-+          ld_shlibs=no
-+          ;;
-+        *)
-+          if $LD --help 2>&1 | grep ': supported targets:.* elf' > /dev/null; then
-+            hardcode_libdir_flag_spec='`test -z "$SCOABSPATH" && echo ${wl}-rpath,$libdir`'
-+          else
-+            ld_shlibs=no
-+          fi
-+          ;;
-+      esac
-+      ;;
-+    sunos4*)
-+      hardcode_direct=yes
-+      ;;
-+    *)
-+      if $LD --help 2>&1 | grep ': supported targets:.* elf' > /dev/null; then
-+        :
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+  esac
-+  if test "$ld_shlibs" = no; then
-+    hardcode_libdir_flag_spec=
-+  fi
-+else
-+  case "$host_os" in
-+    aix3*)
-+      # Note: this linker hardcodes the directories in LIBPATH if there
-+      # are no directories specified by -L.
-+      hardcode_minus_L=yes
-+      if test "$GCC" = yes; then
-+        # Neither direct hardcoding nor static linking is supported with a
-+        # broken collect2.
-+        hardcode_direct=unsupported
-+      fi
-+      ;;
-+    aix[4-9]*)
-+      if test "$host_cpu" = ia64; then
-+        # On IA64, the linker does run time linking by default, so we don't
-+        # have to do anything special.
-+        aix_use_runtimelinking=no
-+      else
-+        aix_use_runtimelinking=no
-+        # Test if we are trying to use run time linking or normal
-+        # AIX style linking. If -brtl is somewhere in LDFLAGS, we
-+        # need to do runtime linking.
-+        case $host_os in aix4.[23]|aix4.[23].*|aix[5-9]*)
-+          for ld_flag in $LDFLAGS; do
-+            if (test $ld_flag = "-brtl" || test $ld_flag = "-Wl,-brtl"); then
-+              aix_use_runtimelinking=yes
-+              break
-+            fi
-+          done
-+          ;;
-+        esac
-+      fi
-+      hardcode_direct=yes
-+      hardcode_libdir_separator=':'
-+      if test "$GCC" = yes; then
-+        case $host_os in aix4.[012]|aix4.[012].*)
-+          collect2name=`${CC} -print-prog-name=collect2`
-+          if test -f "$collect2name" && \
-+            strings "$collect2name" | grep resolve_lib_name >/dev/null
-+          then
-+            # We have reworked collect2
-+            :
-+          else
-+            # We have old collect2
-+            hardcode_direct=unsupported
-+            hardcode_minus_L=yes
-+            hardcode_libdir_flag_spec='-L$libdir'
-+            hardcode_libdir_separator=
-+          fi
-+          ;;
-+        esac
-+      fi
-+      # Begin _LT_AC_SYS_LIBPATH_AIX.
-+      echo 'int main () { return 0; }' > conftest.c
-+      ${CC} ${LDFLAGS} conftest.c -o conftest
-+      aix_libpath=`dump -H conftest 2>/dev/null | sed -n -e '/Import File Strings/,/^$/ { /^0/ { s/^0  *\(.*\)$/\1/; p; }
-+}'`
-+      if test -z "$aix_libpath"; then
-+        aix_libpath=`dump -HX64 conftest 2>/dev/null | sed -n -e '/Import File Strings/,/^$/ { /^0/ { s/^0  *\(.*\)$/\1/; p; }
-+}'`
-+      fi
-+      if test -z "$aix_libpath"; then
-+        aix_libpath="/usr/lib:/lib"
-+      fi
-+      rm -f conftest.c conftest
-+      # End _LT_AC_SYS_LIBPATH_AIX.
-+      if test "$aix_use_runtimelinking" = yes; then
-+        hardcode_libdir_flag_spec='${wl}-blibpath:$libdir:'"$aix_libpath"
-+      else
-+        if test "$host_cpu" = ia64; then
-+          hardcode_libdir_flag_spec='${wl}-R $libdir:/usr/lib:/lib'
-+        else
-+          hardcode_libdir_flag_spec='${wl}-blibpath:$libdir:'"$aix_libpath"
-+        fi
-+      fi
-+      ;;
-+    amigaos*)
-+      case "$host_cpu" in
-+        powerpc)
-+          ;;
-+        m68k)
-+          hardcode_libdir_flag_spec='-L$libdir'
-+          hardcode_minus_L=yes
-+          ;;
-+      esac
-+      ;;
-+    bsdi[45]*)
-+      ;;
-+    cygwin* | mingw* | pw32* | cegcc*)
-+      # When not using gcc, we currently assume that we are using
-+      # Microsoft Visual C++.
-+      # hardcode_libdir_flag_spec is actually meaningless, as there is
-+      # no search path for DLLs.
-+      hardcode_libdir_flag_spec=' '
-+      libext=lib
-+      ;;
-+    darwin* | rhapsody*)
-+      hardcode_direct=no
-+      if { case $cc_basename in ifort*) true;; *) test "$GCC" = yes;; esac; }; then
-+        :
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    dgux*)
-+      hardcode_libdir_flag_spec='-L$libdir'
-+      ;;
-+    freebsd2.[01]*)
-+      hardcode_direct=yes
-+      hardcode_minus_L=yes
-+      ;;
-+    freebsd* | dragonfly* | midnightbsd*)
-+      hardcode_libdir_flag_spec='-R$libdir'
-+      hardcode_direct=yes
-+      ;;
-+    hpux9*)
-+      hardcode_libdir_flag_spec='${wl}+b ${wl}$libdir'
-+      hardcode_libdir_separator=:
-+      hardcode_direct=yes
-+      # hardcode_minus_L: Not really in the search PATH,
-+      # but as the default location of the library.
-+      hardcode_minus_L=yes
-+      ;;
-+    hpux10*)
-+      if test "$with_gnu_ld" = no; then
-+        hardcode_libdir_flag_spec='${wl}+b ${wl}$libdir'
-+        hardcode_libdir_separator=:
-+        hardcode_direct=yes
-+        # hardcode_minus_L: Not really in the search PATH,
-+        # but as the default location of the library.
-+        hardcode_minus_L=yes
-+      fi
-+      ;;
-+    hpux11*)
-+      if test "$with_gnu_ld" = no; then
-+        hardcode_libdir_flag_spec='${wl}+b ${wl}$libdir'
-+        hardcode_libdir_separator=:
-+        case $host_cpu in
-+          hppa*64*|ia64*)
-+            hardcode_direct=no
-+            ;;
-+          *)
-+            hardcode_direct=yes
-+            # hardcode_minus_L: Not really in the search PATH,
-+            # but as the default location of the library.
-+            hardcode_minus_L=yes
-+            ;;
-+        esac
-+      fi
-+      ;;
-+    irix5* | irix6* | nonstopux*)
-+      hardcode_libdir_flag_spec='${wl}-rpath ${wl}$libdir'
-+      hardcode_libdir_separator=:
-+      ;;
-+    netbsd*)
-+      hardcode_libdir_flag_spec='-R$libdir'
-+      hardcode_direct=yes
-+      ;;
-+    newsos6)
-+      hardcode_direct=yes
-+      hardcode_libdir_flag_spec='${wl}-rpath ${wl}$libdir'
-+      hardcode_libdir_separator=:
-+      ;;
-+    *nto* | *qnx*)
-+      ;;
-+    openbsd*)
-+      if test -f /usr/libexec/ld.so; then
-+        hardcode_direct=yes
-+        if test -z "`echo __ELF__ | $CC -E - | grep __ELF__`" || test "$host_os-$host_cpu" = "openbsd2.8-powerpc"; then
-+          hardcode_libdir_flag_spec='${wl}-rpath,$libdir'
-+        else
-+          case "$host_os" in
-+            openbsd[01].* | openbsd2.[0-7] | openbsd2.[0-7].*)
-+              hardcode_libdir_flag_spec='-R$libdir'
-+              ;;
-+            *)
-+              hardcode_libdir_flag_spec='${wl}-rpath,$libdir'
-+              ;;
-+          esac
-+        fi
-+      else
-+        ld_shlibs=no
-+      fi
-+      ;;
-+    os2*)
-+      hardcode_libdir_flag_spec='-L$libdir'
-+      hardcode_minus_L=yes
-+      ;;
-+    osf3*)
-+      hardcode_libdir_flag_spec='${wl}-rpath ${wl}$libdir'
-+      hardcode_libdir_separator=:
-+      ;;
-+    osf4* | osf5*)
-+      if test "$GCC" = yes; then
-+        hardcode_libdir_flag_spec='${wl}-rpath ${wl}$libdir'
-+      else
-+        # Both cc and cxx compiler support -rpath directly
-+        hardcode_libdir_flag_spec='-rpath $libdir'
-+      fi
-+      hardcode_libdir_separator=:
-+      ;;
-+    solaris*)
-+      hardcode_libdir_flag_spec='-R$libdir'
-+      ;;
-+    sunos4*)
-+      hardcode_libdir_flag_spec='-L$libdir'
-+      hardcode_direct=yes
-+      hardcode_minus_L=yes
-+      ;;
-+    sysv4)
-+      case $host_vendor in
-+        sni)
-+          hardcode_direct=yes # is this really true???
-+          ;;
-+        siemens)
-+          hardcode_direct=no
-+          ;;
-+        motorola)
-+          hardcode_direct=no #Motorola manual says yes, but my tests say they lie
-+          ;;
-+      esac
-+      ;;
-+    sysv4.3*)
-+      ;;
-+    sysv4*MP*)
-+      if test -d /usr/nec; then
-+        ld_shlibs=yes
-+      fi
-+      ;;
-+    sysv4*uw2* | sysv5OpenUNIX* | sysv5UnixWare7.[01].[10]* | unixware7* | sco3.2v5.0.[024]*)
-+      ;;
-+    sysv5* | sco3.2v5* | sco5v6*)
-+      hardcode_libdir_flag_spec='`test -z "$SCOABSPATH" && echo ${wl}-R,$libdir`'
-+      hardcode_libdir_separator=':'
-+      ;;
-+    uts4*)
-+      hardcode_libdir_flag_spec='-L$libdir'
-+      ;;
-+    *)
-+      ld_shlibs=no
-+      ;;
-+  esac
-+fi
-+
-+# Check dynamic linker characteristics
-+# Code taken from libtool.m4's _LT_SYS_DYNAMIC_LINKER.
-+# Unlike libtool.m4, here we don't care about _all_ names of the library, but
-+# only about the one the linker finds when passed -lNAME. This is the last
-+# element of library_names_spec in libtool.m4, or possibly two of them if the
-+# linker has special search rules.
-+library_names_spec=      # the last element of library_names_spec in libtool.m4
-+libname_spec='lib$name'
-+case "$host_os" in
-+  aix3*)
-+    library_names_spec='$libname.a'
-+    ;;
-+  aix[4-9]*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  amigaos*)
-+    case "$host_cpu" in
-+      powerpc*)
-+        library_names_spec='$libname$shrext' ;;
-+      m68k)
-+        library_names_spec='$libname.a' ;;
-+    esac
-+    ;;
-+  beos*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  bsdi[45]*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  cygwin* | mingw* | pw32* | cegcc*)
-+    shrext=.dll
-+    library_names_spec='$libname.dll.a $libname.lib'
-+    ;;
-+  darwin* | rhapsody*)
-+    shrext=.dylib
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  dgux*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  freebsd[23].*)
-+    library_names_spec='$libname$shrext$versuffix'
-+    ;;
-+  freebsd* | dragonfly* | midnightbsd*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  gnu*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  haiku*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  hpux9* | hpux10* | hpux11*)
-+    case $host_cpu in
-+      ia64*)
-+        shrext=.so
-+        ;;
-+      hppa*64*)
-+        shrext=.sl
-+        ;;
-+      *)
-+        shrext=.sl
-+        ;;
-+    esac
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  interix[3-9]*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  irix5* | irix6* | nonstopux*)
-+    library_names_spec='$libname$shrext'
-+    case "$host_os" in
-+      irix5* | nonstopux*)
-+        libsuff= shlibsuff=
-+        ;;
-+      *)
-+        case $LD in
-+          *-32|*"-32 "|*-melf32bsmip|*"-melf32bsmip ") libsuff= shlibsuff= ;;
-+          *-n32|*"-n32 "|*-melf32bmipn32|*"-melf32bmipn32 ") libsuff=32 shlibsuff=N32 ;;
-+          *-64|*"-64 "|*-melf64bmip|*"-melf64bmip ") libsuff=64 shlibsuff=64 ;;
-+          *) libsuff= shlibsuff= ;;
-+        esac
-+        ;;
-+    esac
-+    ;;
-+  linux*oldld* | linux*aout* | linux*coff*)
-+    ;;
-+  linux* | k*bsd*-gnu | kopensolaris*-gnu)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  knetbsd*-gnu)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  netbsd*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  newsos6)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  *nto* | *qnx*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  openbsd*)
-+    library_names_spec='$libname$shrext$versuffix'
-+    ;;
-+  os2*)
-+    libname_spec='$name'
-+    shrext=.dll
-+    library_names_spec='$libname.a'
-+    ;;
-+  osf3* | osf4* | osf5*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  rdos*)
-+    ;;
-+  solaris*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  sunos4*)
-+    library_names_spec='$libname$shrext$versuffix'
-+    ;;
-+  sysv4 | sysv4.3*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  sysv4*MP*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  sysv5* | sco3.2v5* | sco5v6* | unixware* | OpenUNIX* | sysv4*uw2*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  tpf*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+  uts4*)
-+    library_names_spec='$libname$shrext'
-+    ;;
-+esac
-+
-+sed_quote_subst='s/\(["`$\\]\)/\\\1/g'
-+escaped_wl=`echo "X$wl" | sed -e 's/^X//' -e "$sed_quote_subst"`
-+shlibext=`echo "$shrext" | sed -e 's,^\.,,'`
-+escaped_libname_spec=`echo "X$libname_spec" | sed -e 's/^X//' -e "$sed_quote_subst"`
-+escaped_library_names_spec=`echo "X$library_names_spec" | sed -e 's/^X//' -e "$sed_quote_subst"`
-+escaped_hardcode_libdir_flag_spec=`echo "X$hardcode_libdir_flag_spec" | sed -e 's/^X//' -e "$sed_quote_subst"`
-+
-+LC_ALL=C sed -e 's/^\([a-zA-Z0-9_]*\)=/acl_cv_\1=/' <<EOF
-+
-+# How to pass a linker flag through the compiler.
-+wl="$escaped_wl"
-+
-+# Static library suffix (normally "a").
-+libext="$libext"
-+
-+# Shared library suffix (normally "so").
-+shlibext="$shlibext"
-+
-+# Format of library name prefix.
-+libname_spec="$escaped_libname_spec"
-+
-+# Library names that the linker finds when passed -lNAME.
-+library_names_spec="$escaped_library_names_spec"
-+
-+# Flag to hardcode \$libdir into a binary during linking.
-+# This must work even if \$libdir does not exist.
-+hardcode_libdir_flag_spec="$escaped_hardcode_libdir_flag_spec"
-+
-+# Whether we need a single -rpath flag with a separated argument.
-+hardcode_libdir_separator="$hardcode_libdir_separator"
-+
-+# Set to yes if using DIR/libNAME.so during linking hardcodes DIR into the
-+# resulting binary.
-+hardcode_direct="$hardcode_direct"
-+
-+# Set to yes if using the -LDIR flag during linking hardcodes DIR into the
-+# resulting binary.
-+hardcode_minus_L="$hardcode_minus_L"
-+
-+EOF
 diff --git a/src/evrtsp/evrtsp.h b/src/evrtsp/evrtsp.h
-index 2d5d091..6b77af4 100644
+index 2d5d091..2cf7780 100644
 --- a/src/evrtsp/evrtsp.h
 +++ b/src/evrtsp/evrtsp.h
 @@ -153,6 +153,10 @@ void evrtsp_connection_set_ciphercb(struct evrtsp_connection *evcon,
@@ -771,11 +13,179 @@ index 2d5d091..6b77af4 100644
  /** Get the remote address and port associated with this connection. */
  void evrtsp_connection_get_peer(struct evrtsp_connection *evcon,
      char **address, u_short *port);
+@@ -162,7 +166,7 @@ void
+ evrtsp_connection_get_local_address(struct evrtsp_connection *evcon,
+     char **address, u_short *port, int *family);
+ 
+-/** The connection gets ownership of the request */
++/** The connection gets ownership of the request, including on a -1 return. */
+ int evrtsp_make_request(struct evrtsp_connection *evcon,
+     struct evrtsp_request *req,
+     enum evrtsp_cmd_type type, const char *uri);
+diff --git a/src/evrtsp/rtsp.c b/src/evrtsp/rtsp.c
+index 4f70d48..5b9875c 100644
+--- a/src/evrtsp/rtsp.c
++++ b/src/evrtsp/rtsp.c
+@@ -1483,8 +1483,18 @@ event_debug(("%s: TEST", __func__));
+ 	TAILQ_INSERT_TAIL(&evcon->requests, req, next);
+ 
+ 	/* If the connection object is not connected; make it so */
+-	if (!evrtsp_connected(evcon))
+-		return (evrtsp_connection_connect(evcon));
++	if (!evrtsp_connected(evcon)) {
++		int result = evrtsp_connection_connect(evcon);
++		if (result < 0) {
++			/* Ownership transferred on enqueue. A caller may keep its
++			 * media session alive on control failure, so no queued request
++			 * may outlive the caller's failed callback context. */
++			TAILQ_REMOVE(&evcon->requests, req, next);
++			req->evcon = NULL;
++			evrtsp_request_free(req);
++		}
++		return (result);
++	}
+ 
+ 	/*
+ 	 * If it's connected already and we are the first in the queue,
+diff --git a/src/httpd.c b/src/httpd.c
+index 3645f55..8a7c255 100644
+--- a/src/httpd.c
++++ b/src/httpd.c
+@@ -28,6 +28,7 @@
+ #include <limits.h>
+ #include <errno.h>
+ #include <time.h>
++#include <pthread.h>
+ #include <sys/param.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+@@ -945,6 +946,34 @@ httpd_speaker_update_handler(short event_mask, void *ctx)
+ 
+ /* ---------------------------- REQUEST CALLBACKS --------------------------- */
+ 
++// Shutdown must not free server requests/modules while queued handlers still
++// use them or need the HTTP thread to finish sending their replies.
++static pthread_mutex_t request_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t request_idle = PTHREAD_COND_INITIALIZER;
++static unsigned int requests_in_flight;
++static bool requests_stopping;
++
++static void
++request_finished(void)
++{
++  pthread_mutex_lock(&request_lock);
++  if (--requests_in_flight == 0)
++    pthread_cond_broadcast(&request_idle);
++  pthread_mutex_unlock(&request_lock);
++}
++
++// Called by the main shutdown thread while the HTTP and worker loops remain
++// alive, so admitted handlers can still send replies before their owners die.
++static void
++requests_drain(void)
++{
++  pthread_mutex_lock(&request_lock);
++  requests_stopping = true;
++  while (requests_in_flight)
++    pthread_cond_wait(&request_idle, &request_lock);
++  pthread_mutex_unlock(&request_lock);
++}
++
+ // Worker thread, invoked by request_cb() below
+ static void
+ request_async_cb(void *arg)
+@@ -956,34 +985,42 @@ request_async_cb(void *arg)
+   // Some handlers require an evbase to schedule events
+   hreq->evbase = worker_evbase_get();
+   hreq->module->request(hreq);
++  request_finished();
+ }
+ 
+-// httpd thread
+-static void
+-request_cb(struct httpd_request *hreq, void *arg)
++// Returns true when ownership of completion passes to an async worker.
++static bool
++request_dispatch(struct httpd_request *hreq, void *arg)
+ {
+   if (is_cors_preflight(hreq, httpd_allow_origin))
+     {
+       httpd_send_reply(hreq, HTTP_OK, "OK", HTTPD_SEND_NO_GZIP);
+-      return;
++      return false;
+     }
+   else if (!hreq->uri || !hreq->uri_parsed)
+     {
+       DPRINTF(E_WARN, L_HTTPD, "Invalid URI in request: '%s'\n", hreq->uri);
+       httpd_redirect_to(hreq, "/");
+-      return;
++      return false;
+     }
+   else if (!hreq->path)
+     {
+       DPRINTF(E_WARN, L_HTTPD, "Invalid path in request: '%s'\n", hreq->uri);
+       httpd_redirect_to(hreq, "/");
+-      return;
++      return false;
+     }
+ 
+   httpd_request_handler_set(hreq);
+   if (hreq->module && hreq->is_async)
+     {
+-      worker_execute(request_async_cb, &hreq, sizeof(struct httpd_request *), 0);
++      if (worker_try_execute(request_async_cb, &hreq, sizeof(struct httpd_request *), 0))
++        return true;
++
++      // We are still on the HTTP thread; do not synchronously dispatch a
++      // reply back to that same thread after the worker rejected the task.
++      hreq->is_async = false;
++      httpd_send_error(hreq, HTTP_SERVUNAVAIL, "Server is busy");
++      return false;
+     }
+   else if (hreq->module)
+     {
+@@ -998,7 +1035,26 @@ request_cb(struct httpd_request *hreq, void *arg)
+       serve_file(hreq);
+     }
+ 
+-  // Don't touch hreq here, if async it has been passed to a worker thread
++  return false;
++}
++
++// httpd thread
++static void
++request_cb(struct httpd_request *hreq, void *arg)
++{
++  pthread_mutex_lock(&request_lock);
++  if (requests_stopping)
++    {
++      pthread_mutex_unlock(&request_lock);
++      httpd_send_error(hreq, HTTP_SERVUNAVAIL, "Server is stopping");
++      return;
++    }
++  requests_in_flight++;
++  pthread_mutex_unlock(&request_lock);
++
++  // Handlers may free hreq before returning; only inspect the returned flag.
++  if (!request_dispatch(hreq, arg))
++    request_finished();
+ }
+ 
+ 
+@@ -1611,6 +1667,8 @@ httpd_deinit(void)
+ {
+   listener_remove(httpd_speaker_update_handler);
+ 
++  requests_drain();
++
+   // Give modules a chance to hang up connections nicely
+   modules_deinit();
+ 
 diff --git a/src/httpd_jsonapi.c b/src/httpd_jsonapi.c
-index 619dfee..c3b4c8c 100644
+index 619dfee..6a744db 100644
 --- a/src/httpd_jsonapi.c
 +++ b/src/httpd_jsonapi.c
-@@ -1629,6 +1629,8 @@ speaker_to_json(struct player_speaker_info *spk)
+@@ -1629,11 +1629,15 @@ speaker_to_json(struct player_speaker_info *spk)
    json_object_object_add(output, "name", json_object_new_string(spk->name));
    json_object_object_add(output, "type", json_object_new_string(spk->output_type));
    json_object_object_add(output, "selected", json_object_new_boolean(spk->selected));
@@ -784,6 +194,139 @@ index 619dfee..c3b4c8c 100644
    json_object_object_add(output, "has_password", json_object_new_boolean(spk->has_password));
    json_object_object_add(output, "requires_auth", json_object_new_boolean(spk->requires_auth));
    json_object_object_add(output, "needs_auth_key", json_object_new_boolean(spk->needs_auth_key));
+   json_object_object_add(output, "volume", json_object_new_int(spk->absvol));
+   json_object_object_add(output, "offset_ms", json_object_new_int(spk->offset_ms));
++  json_object_object_add(output, "channel_mix", json_object_new_int(spk->channel_mix));
++  json_object_object_add(output, "rear_direct", json_object_new_boolean(spk->rear_direct));
+   json_object_object_add(output, "format", json_object_new_string(media_format_to_string(spk->format)));
+   json_object_object_add(output, "supported_formats", supported_formats);
+ 
+@@ -1750,6 +1754,21 @@ jsonapi_reply_outputs_put_byid(struct httpd_request *hreq)
+ 	goto error;
+     }
+ 
++  if (jparse_contains_key(request, "rear_direct", json_type_boolean))
++    {
++      ret = player_rear_direct_set(jparse_bool_from_obj(request, "rear_direct"));
++      if (ret < 0)
++	goto error;
++    }
++
++  if (jparse_contains_key(request, "channel_mix", json_type_int))
++    {
++      int channel_mix = jparse_int_from_obj(request, "channel_mix");
++      ret = player_speaker_channel_mix_set(output_id, channel_mix);
++      if (ret < 0)
++	goto error;
++    }
++
+   if (jparse_contains_key(request, "offset_ms", json_type_int))
+     {
+       offset_ms = jparse_int_from_obj(request, "offset_ms");
+diff --git a/src/input.c b/src/input.c
+index cf0fee0..a6173c5 100644
+--- a/src/input.c
++++ b/src/input.c
+@@ -846,6 +846,69 @@ input_read(void *data, size_t size, short *flag, void **flagdata)
+   return len;
+ }
+ 
++// DALI patch: see input.h. Drops only across sync markers, which are a
++// once-per-second clock hint the next marker repeats; any other marker (a
++// quality change, EOF, metadata) ends the drop so the player still sees it.
++size_t
++input_buffered_bytes(void)
++{
++  size_t len;
++
++  pthread_mutex_lock(&input_buffer.mutex);
++  len = evbuffer_get_length(input_buffer.evbuf);
++  pthread_mutex_unlock(&input_buffer.mutex);
++
++  return len;
++}
++
++size_t
++input_drop_oldest(size_t keep_bytes, size_t frame_bytes)
++{
++  struct marker *marker;
++  size_t len;
++  size_t drop;
++  size_t limit;
++
++  if (frame_bytes == 0)
++    return 0;
++
++  pthread_mutex_lock(&input_buffer.mutex);
++
++  len = evbuffer_get_length(input_buffer.evbuf);
++  drop = len > keep_bytes ? len - keep_bytes : 0;
++
++  // Leading sync markers go with the audio they mark.
++  for (marker = input_buffer.marker_tail; marker && drop > 0; marker = input_buffer.marker_tail)
++    {
++      if (marker->pos > input_buffer.bytes_read + drop)
++	break;
++      if (marker->flag != INPUT_FLAG_SYNC)
++	{
++	  drop = marker->pos > input_buffer.bytes_read ? marker->pos - input_buffer.bytes_read : 0;
++	  break;
++	}
++      input_buffer.marker_tail = marker->prev;
++      marker_free(marker);
++    }
++
++  // Never split a frame; a misaligned read would swap channels and bytes.
++  drop -= drop % frame_bytes;
++  limit = len - (len % frame_bytes);
++  if (drop > limit)
++    drop = limit;
++
++  if (drop > 0)
++    {
++      evbuffer_drain(input_buffer.evbuf, drop);
++      input_buffer.bytes_read += drop;
++    }
++
++  pthread_cond_signal(&input_buffer.cond);
++  pthread_mutex_unlock(&input_buffer.mutex);
++
++  return drop;
++}
++
+ void
+ input_buffer_full_cb(input_cb cb)
+ {
+diff --git a/src/input.h b/src/input.h
+index 4059eb9..e693b8c 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -187,6 +187,25 @@ input_read(void *data, size_t size, short *flag, void **flagdata);
+ void
+ input_buffer_full_cb(input_cb cb);
+ 
++/*
++ * DALI patch: bytes waiting in the input buffer (read by the input from the
++ * source, not yet read by the player).
++ */
++size_t
++input_buffered_bytes(void);
++
++/*
++ * DALI patch: for a live source, audio that waited in the input buffer while
++ * the player was not reading (speakers starting, an underrun refilling the
++ * whole buffer) would otherwise be played that much late for the rest of the
++ * session. Drops the oldest bytes so at most keep_bytes remain, in whole
++ * frames, stopping at the first marker other than a sync marker.
++ *
++ * @return       Number of bytes dropped
++ */
++size_t
++input_drop_oldest(size_t keep_bytes, size_t frame_bytes);
++
+ /*
+  * Tells the input to start, i.e. after calling this function the input buffer
+  * will begin to fill up, and should be read periodically with input_read(). If
 diff --git a/src/inputs/pipe.c b/src/inputs/pipe.c
 index 83a0300..eb01c50 100644
 --- a/src/inputs/pipe.c
@@ -902,11 +445,166 @@ index 83a0300..eb01c50 100644
    .init = init,
    .deinit = deinit,
  };
+diff --git a/src/outputs.c b/src/outputs.c
+index ffa2cb1..199e834 100644
+--- a/src/outputs.c
++++ b/src/outputs.c
+@@ -118,6 +118,7 @@ static int outputs_master_volume;
+ static uint64_t outputs_buffer_duration_ms;
+ 
+ static bool outputs_exclusive_mode;
++bool outputs_rear_direct;
+ 
+ static struct outputs_callback_register outputs_cb_register[OUTPUTS_MAX_CALLBACKS];
+ static struct event *outputs_deferredev;
+@@ -125,6 +126,57 @@ static struct timeval outputs_stop_timeout = { OUTPUTS_STOP_TIMEOUT, 0 };
+ 
+ // Last element is a zero terminator
+ static struct output_quality_subscription output_quality_subscriptions[OUTPUTS_MAX_QUALITY_SUBSCRIPTIONS + 1];
++
++// DALI: channel_mix is not stored in the speakers table, so a device that goes
++// away (mDNS expiry) or is replaced by a higher priority type (AirPlay 1 ->
++// AirPlay 2) would come back with mix 0 and a rear speaker would play the
++// front stereo. Remember the last mix per device id for the life of the process.
++#define OUTPUTS_CHANNEL_MIX_MEMORY 64
++static struct
++{
++  uint64_t id;
++  int channel_mix;
++  bool used;
++} outputs_channel_mix_memory[OUTPUTS_CHANNEL_MIX_MEMORY];
++static int outputs_channel_mix_memory_next;
++
++static void
++channel_mix_remember(uint64_t id, int channel_mix)
++{
++  int i;
++
++  for (i = 0; i < OUTPUTS_CHANNEL_MIX_MEMORY; i++)
++    {
++      if (outputs_channel_mix_memory[i].used && outputs_channel_mix_memory[i].id == id)
++	{
++	  outputs_channel_mix_memory[i].channel_mix = channel_mix;
++	  return;
++	}
++    }
++
++  if (channel_mix == 0)
++    return; // Nothing to remember, 0 is the default
++
++  i = outputs_channel_mix_memory_next;
++  outputs_channel_mix_memory_next = (i + 1) % OUTPUTS_CHANNEL_MIX_MEMORY;
++  outputs_channel_mix_memory[i].used = true;
++  outputs_channel_mix_memory[i].id = id;
++  outputs_channel_mix_memory[i].channel_mix = channel_mix;
++}
++
++static int
++channel_mix_recall(uint64_t id)
++{
++  int i;
++
++  for (i = 0; i < OUTPUTS_CHANNEL_MIX_MEMORY; i++)
++    {
++      if (outputs_channel_mix_memory[i].used && outputs_channel_mix_memory[i].id == id)
++	return outputs_channel_mix_memory[i].channel_mix;
++    }
++
++  return 0;
++}
+ static bool outputs_got_new_subscription;
+ 
+ 
+@@ -779,6 +831,7 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+   struct output_device *device;
+   char *keep_name;
+   int keep_offset_ms;
++  int keep_channel_mix;
+   int ret;
+ 
+   for (device = outputs_device_list; device; device = device->next)
+@@ -811,6 +864,7 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+ 
+       keep_name = strdup(device->name);
+       keep_offset_ms = device->offset_ms; // For legacy local audio and Chromecast where offset could come from config file
++      keep_channel_mix = device->channel_mix;
+ 
+       ret = db_speaker_get(device, device->id);
+       if (ret < 0)
+@@ -825,6 +879,11 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+       if (keep_offset_ms != 0)
+ 	device->offset_ms = keep_offset_ms;
+ 
++      if (keep_channel_mix != 0)
++	device->channel_mix = keep_channel_mix;
++      else
++	device->channel_mix = channel_mix_recall(device->id);
++
+       if (new_deselect)
+ 	device->selected = 0;
+ 
+@@ -900,6 +959,8 @@ outputs_device_remove(struct output_device *remove)
+   if (!device)
+     return;
+ 
++  channel_mix_remember(remove->id, remove->channel_mix);
++
+   // Save device volume
+   ret = db_speaker_save(remove);
+   if (ret < 0)
+@@ -1035,6 +1096,7 @@ outputs_device_volume_set(struct output_device *device, output_status_cb cb)
+   if (!device->session)
+     return 0; // Device isn't active
+ 
++  device->volume_control_failed = false;
+   ret = outputs[device->type]->device_volume_set(device, callback_add(device, cb));
+ 
+   return ret; // We don't change device state just because of a failed volume change
+diff --git a/src/outputs.h b/src/outputs.h
+index e8474c9..fcd37c4 100644
+--- a/src/outputs.h
++++ b/src/outputs.h
+@@ -125,6 +125,8 @@ struct output_device
+   int volume;
+   int relvol;
+   int max_volume;
++  // Control error is separate from connected/streaming media state.
++  bool volume_control_failed;
+ 
+   // Quality of audio output
+   struct media_quality quality;
+@@ -136,6 +138,8 @@ struct output_device
+ 
+   // For user config of speaker start
+   int offset_ms;
++  // DALI: 0 = the stereo program as is, 1 = the back of Surround, 2 = the front.
++  int channel_mix;
+ 
+   // Address
+   char *v4_address;
+@@ -194,6 +198,9 @@ struct output_buffer
+   struct output_data data[OUTPUTS_MAX_QUALITY_SUBSCRIPTIONS + 2];
+ };
+ 
++// DALI: while true, rear streams play the input straight through (Surround off, speaker test).
++extern bool outputs_rear_direct;
++
+ struct output_definition
+ {
+   // Name of the output
 diff --git a/src/outputs/airplay.c b/src/outputs/airplay.c
-index 4290b75..a4fdafc 100644
+index 4290b75..86d514e 100644
 --- a/src/outputs/airplay.c
 +++ b/src/outputs/airplay.c
-@@ -97,8 +97,37 @@
+@@ -24,6 +24,7 @@
+ #include <stdint.h>
+ #include <inttypes.h>
+ #include <math.h>
++#include <ctype.h>
+ #include <errno.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -97,8 +98,40 @@
  // audio payload encryption. For normal pairing the key is 32 bytes.
  #define AIRPLAY_AUDIO_KEY_LEN 32
  
@@ -916,6 +614,9 @@ index 4290b75..a4fdafc 100644
 +// DALI: 1000 ≈ 8 s at 352/44100. Bluesound PowerNodes keep asking for aged
 +// seqnums during WiFi blips; a deeper ring avoids delivery_unrecoverable
 +// misses that used to cascade into session thrash. Memory cost is small.
++// DALI patch: how long a full local UDP queue (ENOBUFS/EAGAIN) may last before
++// the session is failed. See packet_send().
++#define AIRPLAY_SEND_BLOCKED_GRACE_MS 3000
 +#define AIRPLAY_PACKET_BUFFER_SIZE    2000
 +
 +// DALI: scheduling lead uses start_buffer_ms minus this, NOT minus the full
@@ -935,7 +636,7 @@ index 4290b75..a4fdafc 100644
 +// of milliseconds; three seconds still leaves ample transient headroom.
 +#define AIRPLAY_STREAM_CONTROL_TIMEOUT_SEC 3
 +
-+// Retransmit storm breaker. Live evidence: Kitchen/D request 2–4 unique
++// Retransmit storm breaker. Live evidence: MICHAEL S/D request 2–4 unique
 +// packets/s on ordinary WiFi; unbounded honouring of duplicate/aged requests
 +// then crowds the same UDP path as live audio and amplifies loss.
 +#define AIRPLAY_RESEND_MAX_LEN        8
@@ -946,7 +647,78 @@ index 4290b75..a4fdafc 100644
  
  #define AIRPLAY_MD_DELAY_STARTUP      15360
  #define AIRPLAY_MD_DELAY_SWITCH       (AIRPLAY_MD_DELAY_STARTUP * 2)
-@@ -283,6 +312,33 @@ struct airplay_session
+@@ -208,11 +241,62 @@ struct airplay_extra
+   bool use_ptp;
+ };
+ 
++// DALI: rear surround state (see channel_mix_apply())
++#define REAR_HISTORY_FRAMES 2048
++#define REAR_ALLPASS_FRAMES 1024
++#define REAR_FFT_FRAMES 512
++#define REAR_FFT_HOP 128
++#define REAR_FFT_BINS (REAR_FFT_FRAMES / 2 + 1)
++#define REAR_DELAY_MS 12
++#define REAR_ALLPASS_GAIN 0.5f
++
++struct rear_state
++{
++  float history[2][REAR_HISTORY_FRAMES];
++  unsigned pos;
++  unsigned delay;
++  float allpass[2][2][REAR_ALLPASS_FRAMES];
++  unsigned allpass_len[2][2];
++  unsigned allpass_pos[2][2];
++  float wet;
++  float wet_step;
++  float input[2][REAR_FFT_FRAMES];
++  float output[2][REAR_FFT_FRAMES];
++  unsigned input_pos;
++  unsigned output_pos;
++  unsigned hop_count;
++  float window[REAR_FFT_FRAMES];
++  float twiddle_re[REAR_FFT_FRAMES / 2];
++  float twiddle_im[REAR_FFT_FRAMES / 2];
++  uint16_t reversed[REAR_FFT_FRAMES];
++  float power_left[REAR_FFT_BINS];
++  float power_right[REAR_FFT_BINS];
++  float cross_re[REAR_FFT_BINS];
++  float cross_im[REAR_FFT_BINS];
++  float ambience[REAR_FFT_BINS];
++  float surround[REAR_FFT_BINS];
++  float bass_weight[REAR_FFT_BINS];
++  float opposed_pan[REAR_FFT_BINS];
++  float spec_re[REAR_FFT_FRAMES];
++  float spec_im[REAR_FFT_FRAMES];
++  float measure_step;
++  float mask_step;
++  float rear_peak_gain;
++  float rear_peak_release;
++};
++
+ struct airplay_master_session
+ {
+   struct evbuffer *input_buffer;
+   uint32_t input_buffer_samples;
+ 
++  // DALI: which channel mix this timeline sends (see channel_mix_apply())
++  int channel_mix;
++  struct rear_state rear;
++  uint64_t mix_frames;
++  double mix_in[2];
++  double mix_out[2];
++
+   // ALAC encoder and buffer for encoded data
+   struct encode_ctx *encode_ctx;
+   struct evbuffer *encoded_buffer;
+@@ -257,6 +341,7 @@ struct airplay_session
+   bool supports_encryption;
+ 
+   struct event *deferredev;
++  bool volume_failure_pending;
+ 
+   int reqs_in_flight;
+   int cseq;
+@@ -283,6 +368,33 @@ struct airplay_session
    // amplifier or DSP delays)
    int offset_samples;
  
@@ -980,7 +752,7 @@ index 4290b75..a4fdafc 100644
    char *local_v4_address;
    char *local_v6_address;
    char local_mac_address[18];
-@@ -492,6 +548,9 @@ sequence_start(enum airplay_seq_type seq_type, struct airplay_session *session,
+@@ -492,6 +604,9 @@ sequence_start(enum airplay_seq_type seq_type, struct airplay_session *session,
  static void
  sequence_continue(struct airplay_seq_ctx *seq_ctx);
  
@@ -990,7 +762,7 @@ index 4290b75..a4fdafc 100644
  
  /* ------------------------------- MISC HELPERS ----------------------------- */
  
-@@ -1136,7 +1195,17 @@ master_session_cleanup(struct airplay_master_session *ams)
+@@ -1136,7 +1251,17 @@ master_session_cleanup(struct airplay_master_session *ams)
  	; /* EMPTY */
  
        if (!s)
@@ -1009,8 +781,423 @@ index 4290b75..a4fdafc 100644
        else
  	s->next = ams->next;
      }
-@@ -1204,7 +1273,14 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+@@ -1144,8 +1269,398 @@ master_session_cleanup(struct airplay_master_session *ams)
+   master_session_free(ams);
+ }
+ 
++// Front and rear use the same short-time analysis and overlap-add latency.
++// The rear adds a short, symmetric delay and decorrelates the two channels.
++static void
++rear_state_init(struct rear_state *state, int sample_rate)
++{
++  static const float allpass_ms[2][2] = { { 2.3f, 5.9f }, { 3.1f, 7.3f } };
++  int rate = sample_rate > 0 ? sample_rate : 44100;
++  unsigned delay = (unsigned)((float)rate * REAR_DELAY_MS / 1000.0f);
++  int c;
++  int k;
++  int bits = 0;
++
++  memset(state, 0, sizeof(*state));
++  state->wet = 1.0f;
++  state->wet_step = 1.0f / (0.04f * (float)rate);
++  state->measure_step = 1.0f - expf(-(float)REAR_FFT_HOP / (0.030f * (float)rate));
++  state->mask_step = 1.0f - expf(-(float)REAR_FFT_HOP / (0.025f * (float)rate));
++  state->rear_peak_gain = 1.0f;
++  state->rear_peak_release = 1.0f - expf(-1.0f / (0.080f * (float)rate));
++  state->delay = delay < REAR_HISTORY_FRAMES ? delay : REAR_HISTORY_FRAMES - 1;
++  for (c = 0; c < 2; c++)
++    {
++      for (k = 0; k < 2; k++)
++	{
++	  unsigned len = (unsigned)((float)rate * allpass_ms[c][k] / 1000.0f);
++	  state->allpass_len[c][k] = len < 1 ? 1 : (len < REAR_ALLPASS_FRAMES ? len : REAR_ALLPASS_FRAMES - 1);
++	}
++    }
++
++  while ((1 << bits) < REAR_FFT_FRAMES)
++    bits++;
++  for (k = 0; k < REAR_FFT_FRAMES; k++)
++    {
++      unsigned reversed = 0;
++      for (c = 0; c < bits; c++)
++	if (k & (1 << c))
++	  reversed |= 1u << (bits - 1 - c);
++      state->reversed[k] = (uint16_t)reversed;
++      state->window[k] = sinf((float)M_PI * ((float)k + 0.5f) / (float)REAR_FFT_FRAMES);
++    }
++  for (k = 0; k < REAR_FFT_FRAMES / 2; k++)
++    {
++      state->twiddle_re[k] = cosf(2.0f * (float)M_PI * (float)k / (float)REAR_FFT_FRAMES);
++      state->twiddle_im[k] = -sinf(2.0f * (float)M_PI * (float)k / (float)REAR_FFT_FRAMES);
++    }
++  for (k = 0; k < REAR_FFT_BINS; k++)
++    {
++      float hz = (float)k * (float)rate / (float)REAR_FFT_FRAMES;
++      float weight = fminf(1.0f, hz / 250.0f);
++      state->bass_weight[k] = weight * weight * (3.0f - 2.0f * weight);
++    }
++}
++
++static inline float
++flush_tiny(float value)
++{
++  return (value > -1e-12f && value < 1e-12f) ? 0.0f : value;
++}
++
++// In-place complex FFT of the state's spectrum buffer; `inverse` conjugates the twiddles.
++static void
++rear_fft(struct rear_state *state, bool inverse)
++{
++  float *re = state->spec_re;
++  float *im = state->spec_im;
++  unsigned n = REAR_FFT_FRAMES;
++  unsigned i;
++  unsigned size;
++
++  for (i = 0; i < n; i++)
++    {
++      unsigned j = state->reversed[i];
++      if (j > i)
++	{
++	  float t = re[i]; re[i] = re[j]; re[j] = t;
++	  t = im[i]; im[i] = im[j]; im[j] = t;
++	}
++    }
++  for (size = 2; size <= n; size <<= 1)
++    {
++      unsigned half = size / 2;
++      unsigned step = n / size;
++      unsigned start;
++      for (start = 0; start < n; start += size)
++	{
++	  unsigned k;
++	  for (k = 0; k < half; k++)
++	    {
++	      float wr = state->twiddle_re[k * step];
++	      float wi = inverse ? -state->twiddle_im[k * step] : state->twiddle_im[k * step];
++	      unsigned a = start + k;
++	      unsigned b = a + half;
++	      float tr = wr * re[b] - wi * im[b];
++	      float ti = wr * im[b] + wi * re[b];
++	      re[b] = re[a] - tr;
++	      im[b] = im[a] - ti;
++	      re[a] += tr;
++	      im[a] += ti;
++	    }
++	}
++    }
++}
++
++static inline float
++rear_smoothstep(float x)
++{
++  x = fminf(1.0f, fmaxf(0.0f, x));
++  return x * x * (3.0f - 2.0f * x);
++}
++
++static inline float
++rear_smooth_mask(const float *mask, unsigned bin)
++{
++  float below = mask[bin > 0 ? bin - 1 : bin];
++  float above = mask[bin + 1 < REAR_FFT_BINS ? bin + 1 : bin];
++
++  return 0.25f * below + 0.5f * mask[bin] + 0.25f * above;
++}
++
++// Estimate diffuse energy from complex coherence and phase-encoded surround
++// from negative correlation. A stable interchannel delay stays coherent, even
++// when the real correlation alone would mistake it for ambience.
++static void
++rear_process_hop(struct rear_state *state, int mode)
++{
++  const unsigned n = REAR_FFT_FRAMES;
++  unsigned i;
++  unsigned k;
++
++  for (i = 0; i < n; i++)
++    {
++      unsigned at = (state->input_pos + i) % n;
++      state->spec_re[i] = state->input[0][at] * state->window[i];
++      state->spec_im[i] = state->input[1][at] * state->window[i];
++    }
++  rear_fft(state, false);
++
++  for (k = 0; k < REAR_FFT_BINS; k++)
++    {
++      unsigned m = (n - k) % n;
++      float lr = 0.5f * (state->spec_re[k] + state->spec_re[m]);
++      float li = 0.5f * (state->spec_im[k] - state->spec_im[m]);
++      float rr = 0.5f * (state->spec_im[k] + state->spec_im[m]);
++      float ri = 0.5f * (state->spec_re[m] - state->spec_re[k]);
++      float step = state->measure_step;
++      float l;
++      float r;
++      float normalizer;
++      float real;
++      float imag;
++      float coherence;
++      float balance;
++      float ambience;
++      float surround;
++
++      state->power_left[k] = l = flush_tiny(state->power_left[k] + step * (lr * lr + li * li - state->power_left[k]));
++      state->power_right[k] = r = flush_tiny(state->power_right[k] + step * (rr * rr + ri * ri - state->power_right[k]));
++      state->cross_re[k] = flush_tiny(state->cross_re[k] + step * (lr * rr + li * ri - state->cross_re[k]));
++      state->cross_im[k] = flush_tiny(state->cross_im[k] + step * (li * rr - lr * ri - state->cross_im[k]));
++      normalizer = sqrtf(l * r + 1.0f);
++      real = state->cross_re[k] / normalizer;
++      imag = state->cross_im[k] / normalizer;
++      coherence = sqrtf(real * real + imag * imag);
++      balance = 2.0f * normalizer / (l + r + 2.0f);
++      ambience = rear_smoothstep((l + r) / 8.0f) * rear_smoothstep((0.85f - coherence) / 0.70f)
++	* rear_smoothstep((balance - 0.35f) / 0.55f);
++      // Require both channels and a phase near opposition. Direct panning and
++      // mild stereo phase differences leave the front alone.
++      surround = rear_smoothstep((-real - 0.64f) / 0.22f)
++	* rear_smoothstep((balance - 0.21f) / 0.22f);
++      // A strongly panned, phase-encoded effect has unequal amplitudes.
++      // Remove it in that ratio so it does not leave a phantom centre.
++      state->opposed_pan[k] = flush_tiny(state->opposed_pan[k] + step *
++	  (((l - r) / (l + r + 2.0f)) * rear_smoothstep((0.72f - balance) / 0.27f) - state->opposed_pan[k]));
++      state->ambience[k] = flush_tiny(state->ambience[k] + state->mask_step * (ambience - state->ambience[k]));
++      state->surround[k] = flush_tiny(state->surround[k] + state->mask_step * (surround - state->surround[k]));
++    }
++
++  for (k = 0; k < REAR_FFT_BINS; k++)
++    {
++      unsigned m = (n - k) % n;
++      float lr = 0.5f * (state->spec_re[k] + state->spec_re[m]);
++      float li = 0.5f * (state->spec_im[k] - state->spec_im[m]);
++      float rr = 0.5f * (state->spec_im[k] + state->spec_im[m]);
++      float ri = 0.5f * (state->spec_re[m] - state->spec_re[k]);
++      float bass = state->bass_weight[k];
++      float surround = rear_smooth_mask(state->surround, k);
++      float direct;
++      float side;
++      float pan = 0.0f;
++
++      if (mode == 2)
++	{
++	  // Only subtract side energy. The original mid (dialogue, lead vocal,
++	  // kick) survives even in a bin that also contains a surround effect.
++	  direct = 1.0f;
++	  side = -0.94f * surround * bass;
++	  pan = rear_smooth_mask(state->opposed_pan, k);
++	  // Convert power pan to amplitude pan for the subtraction.
++	  pan /= 1.0f + sqrtf(fmaxf(0.0f, 1.0f - pan * pan));
++	}
++      else
++	{
++	  float ambience = rear_smooth_mask(state->ambience, k);
++	  float width = fmaxf(surround, ambience);
++
++	  // Leave a quiet fill for mono and panned sources. On wide material,
++	  // give the difference signal more room and keep the bass up front.
++	  direct = 0.16f + bass * (0.04f + 0.70f * width);
++	  side = bass * (0.23f * ambience + 0.20f * surround * (1.0f - surround));
++	}
++
++      {
++	float sr = 0.5f * side * (lr - rr);
++	float si = 0.5f * side * (li - ri);
++	lr = direct * lr + (1.0f + pan) * sr;
++	li = direct * li + (1.0f + pan) * si;
++	rr = direct * rr - (1.0f - pan) * sr;
++	ri = direct * ri - (1.0f - pan) * si;
++      }
++
++      // Pack the two real spectra back into one complex inverse transform.
++      state->spec_re[k] = lr - ri;
++      state->spec_im[k] = li + rr;
++      if (m != k)
++	{
++	  state->spec_re[m] = lr + ri;
++	  state->spec_im[m] = rr - li;
++	}
++    }
++  rear_fft(state, true);
++
++  for (i = 0; i < n; i++)
++    {
++      unsigned at = (state->output_pos + i) % n;
++      float scale = state->window[i] * 0.5f / (float)n;
++      state->output[0][at] = flush_tiny(state->output[0][at] + state->spec_re[i] * scale);
++      state->output[1][at] = flush_tiny(state->output[1][at] + state->spec_im[i] * scale);
++    }
++}
++
++static inline float
++rear_allpass(struct rear_state *state, int channel, int stage, float input)
++{
++  unsigned pos = state->allpass_pos[channel][stage];
++  float delayed = state->allpass[channel][stage][pos];
++  float output = -REAR_ALLPASS_GAIN * input + delayed;
++
++  state->allpass[channel][stage][pos] = flush_tiny(input + REAR_ALLPASS_GAIN * output);
++  state->allpass_pos[channel][stage] = (pos + 1) % state->allpass_len[channel][stage];
++  return output;
++}
++
++static inline int
++surround_pcm16(float value)
++{
++  return (int)lrintf(fmaxf(-32768.0f, fminf(32767.0f, value)));
++}
++
++static void
++channel_mix_apply(uint8_t *buf, size_t size, int channels, int bits_per_sample, int mode, struct rear_state *state, bool direct)
++{
++  size_t i;
++
++  if ((mode != 1 && mode != 2) || !state || channels != 2 || bits_per_sample != 16)
++    return;
++
++  for (i = 0; i + 3 < size; i += 4)
++    {
++      float left = (float)(int16_t)(buf[i] | (buf[i + 1] << 8));
++      float right = (float)(int16_t)(buf[i + 2] | (buf[i + 3] << 8));
++      unsigned pos = state->pos;
++      unsigned out_at = state->output_pos;
++      float rear_left;
++      float rear_right;
++      int out_left;
++      int out_right;
++
++      state->input[0][state->input_pos] = left;
++      state->input[1][state->input_pos] = right;
++      state->input_pos = (state->input_pos + 1) % REAR_FFT_FRAMES;
++
++      rear_left = state->output[0][out_at];
++      rear_right = state->output[1][out_at];
++      state->output[0][out_at] = 0.0f;
++      state->output[1][out_at] = 0.0f;
++      state->output_pos = (out_at + 1) % REAR_FFT_FRAMES;
++
++      if (++state->hop_count >= REAR_FFT_HOP)
++	{
++	  state->hop_count = 0;
++	  rear_process_hop(state, mode);
++	}
++
++      if (mode == 1)
++	{
++	  float peak;
++	  float gain;
++
++	  rear_left = rear_allpass(state, 0, 1, rear_allpass(state, 0, 0, rear_left));
++	  rear_right = rear_allpass(state, 1, 1, rear_allpass(state, 1, 0, rear_right));
++	  state->history[0][pos] = rear_left;
++	  state->history[1][pos] = rear_right;
++	  rear_left = state->history[0][(pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES];
++	  rear_right = state->history[1][(pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES];
++	  state->pos = (pos + 1) % REAR_HISTORY_FRAMES;
++
++	  // Link the channels so peak protection does not pull the image to one side.
++	  peak = fmaxf(fabsf(rear_left), fabsf(rear_right));
++	  gain = 1.0f + (state->rear_peak_gain - 1.0f) * (1.0f - state->rear_peak_release);
++	  state->rear_peak_gain = fminf(gain, 32000.0f / fmaxf(32000.0f, peak));
++	  rear_left *= state->rear_peak_gain;
++	  rear_right *= state->rear_peak_gain;
++	}
++
++      // Keep the analysis warm while off, with exact PCM bypass once the fade ends.
++      state->wet += direct ? -state->wet_step : state->wet_step;
++      state->wet = fmaxf(0.0f, fminf(1.0f, state->wet));
++      if (state->wet == 0.0f)
++	continue;
++      out_left = surround_pcm16(left + state->wet * (rear_left - left));
++      out_right = surround_pcm16(right + state->wet * (rear_right - right));
++
++      buf[i] = (uint8_t)((uint16_t)(int16_t)out_left & 0xff);
++      buf[i + 1] = (uint8_t)((uint16_t)(int16_t)out_left >> 8);
++      buf[i + 2] = (uint8_t)((uint16_t)(int16_t)out_right & 0xff);
++      buf[i + 3] = (uint8_t)((uint16_t)(int16_t)out_right >> 8);
++    }
++}
++
++static void
++channel_levels_add(double sums[2], const uint8_t *buf, size_t size, int channels, int bits_per_sample)
++{
++  size_t i;
++
++  if (channels != 2 || bits_per_sample != 16)
++    return;
++
++  for (i = 0; i + 3 < size; i += 4)
++    {
++      double left = (int16_t)(buf[i] | (buf[i + 1] << 8));
++      double right = (int16_t)(buf[i + 2] | (buf[i + 3] << 8));
++
++      sums[0] += left * left;
++      sums[1] += right * right;
++    }
++}
++
++static double
++level_dbfs(double sum, uint64_t frames)
++{
++  double mean;
++
++  if (frames == 0)
++    return -120.0;
++
++  mean = sum / (double)frames / (32768.0 * 32768.0);
++  if (mean < 1e-12)
++    return -120.0;
++
++  return 10.0 * log10(mean);
++}
++
++// Mixes one packet and, every five seconds of audio, logs what this timeline
++// actually sends next to what the player gave it, so the log proves what each
++// speaker pair is receiving.
++static void
++channel_mix_process(struct airplay_master_session *ams)
++{
++  uint64_t window = (uint64_t)ams->quality.sample_rate * 5;
++
++  channel_levels_add(ams->mix_in, ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample);
++  channel_mix_apply(ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample, ams->channel_mix, &ams->rear, outputs_rear_direct);
++  channel_levels_add(ams->mix_out, ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample);
++  ams->mix_frames += ams->samples_per_packet;
++
++  if (ams->mix_frames < window)
++    return;
++
++  DPRINTF(E_LOG, L_AIRPLAY,
++    "AI event=channel_mix_level mix=%s in_l_dbfs=%.1f in_r_dbfs=%.1f out_l_dbfs=%.1f out_r_dbfs=%.1f\n",
++    ams->channel_mix == 1 ? "rear" : ams->channel_mix == 2 ? "front" : "stereo",
++    level_dbfs(ams->mix_in[0], ams->mix_frames), level_dbfs(ams->mix_in[1], ams->mix_frames),
++    level_dbfs(ams->mix_out[0], ams->mix_frames), level_dbfs(ams->mix_out[1], ams->mix_frames));
++
++  ams->mix_frames = 0;
++  ams->mix_in[0] = ams->mix_in[1] = 0;
++  ams->mix_out[0] = ams->mix_out[1] = 0;
++}
++
+ static struct airplay_master_session *
+-master_session_make(struct media_quality *quality, bool use_ptp)
++master_session_make(struct media_quality *quality, bool use_ptp, int channel_mix)
+ {
+   struct airplay_master_session *ams;
+   uint64_t buffer_duration_ms;
+@@ -1156,7 +1671,8 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+   // First check if we already have a suitable session
+   for (ams = airplay_master_sessions; ams; ams = ams->next)
+     {
+-      if (quality_is_equal(quality, &ams->rtp_session->quality) && use_ptp == ams->use_ptp)
++      if (quality_is_equal(quality, &ams->rtp_session->quality) && use_ptp == ams->use_ptp
++	  && channel_mix == ams->channel_mix)
+ 	return ams;
+     }
+ 
+@@ -1202,9 +1718,19 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+ 
+   ams->quality = *quality;
    ams->use_ptp = use_ptp;
++  ams->channel_mix = channel_mix;
++  rear_state_init(&ams->rear, quality->sample_rate);
++  ams->rear.wet = outputs_rear_direct ? 0.0f : 1.0f;
    ams->samples_per_packet = AIRPLAY_SAMPLES_PER_PACKET;
    ams->rawbuf_size = STOB(ams->samples_per_packet, quality->bits_per_sample, quality->channels);
 -  ams->output_buffer_samples = (buffer_duration_ms - AIRPLAY_AUDIO_LATENCY_MS) * quality->sample_rate / 1000;
@@ -1025,7 +1212,7 @@ index 4290b75..a4fdafc 100644
  
    CHECK_NULL(L_AIRPLAY, ams->rawbuf = malloc(ams->rawbuf_size));
    CHECK_NULL(L_AIRPLAY, ams->input_buffer = evbuffer_new());
-@@ -1273,7 +1349,32 @@ session_cleanup(struct airplay_session *session)
+@@ -1273,7 +1799,32 @@ session_cleanup(struct airplay_session *session)
  	; /* EMPTY */
  
        if (!s)
@@ -1059,7 +1246,7 @@ index 4290b75..a4fdafc 100644
        else
  	s->next = session->next;
      }
-@@ -1295,6 +1396,20 @@ session_failure(struct airplay_session *session)
+@@ -1295,11 +1846,37 @@ session_failure(struct airplay_session *session)
    session_cleanup(session);
  }
  
@@ -1071,16 +1258,74 @@ index 4290b75..a4fdafc 100644
 +static void
 +volume_command_failure(struct airplay_session *session)
 +{
++  struct output_device *device = outputs_device_get(session->device_id);
++
++  if (device && device->session == session)
++    device->volume_control_failed = true;
++
 +  DPRINTF(E_WARN, L_AIRPLAY,
-+    "AI event=volume_control_timeout_ignored device='%s' state=streaming\n",
-+    session->devname);
++    "AI event=volume_control_failed device='%s' state=%s action=retain_media\n",
++    session->devname, session->state == AIRPLAY_STATE_STREAMING ? "streaming" : "connected");
 +  session_status(session);
 +}
 +
  static void
  deferred_session_failure_cb(int fd, short what, void *arg)
  {
-@@ -1752,6 +1867,12 @@ airplay_metadata_keep_alive_send(struct airplay_session *session)
+   struct airplay_session *session = arg;
+ 
++  if (session->volume_failure_pending)
++    {
++      session->volume_failure_pending = false;
++      volume_command_failure(session);
++      return;
++    }
++
+   DPRINTF(E_DBG, L_AIRPLAY, "Cleaning up failed session (deferred) on device '%s'\n", session->devname);
+   session_failure(session);
+ }
+@@ -1309,6 +1886,7 @@ deferred_session_failure(struct airplay_session *session)
+ {
+   struct timeval tv;
+ 
++  session->volume_failure_pending = false;
+   if (session->state != AIRPLAY_STATE_AUTH)
+     session->state = AIRPLAY_STATE_FAILED;
+ 
+@@ -1316,6 +1894,23 @@ deferred_session_failure(struct airplay_session *session)
+   evtimer_add(session->deferredev, &tv);
+ }
+ 
++// An immediate RTSP enqueue/connect failure happens before the player command
++// has registered its pending callback. Complete on the next event-loop turn,
++// just as a timeout does, while retaining the media session.
++static void
++deferred_volume_failure(struct airplay_session *session)
++{
++  struct timeval tv;
++
++  // A delivery failure already owns this timer and must win.
++  if (session->state == AIRPLAY_STATE_FAILED || session->state == AIRPLAY_STATE_AUTH)
++    return;
++
++  session->volume_failure_pending = true;
++  evutil_timerclear(&tv);
++  evtimer_add(session->deferredev, &tv);
++}
++
+ static void
+ rtsp_close_cb(struct evrtsp_connection *evcon, void *arg)
+ {
+@@ -1624,7 +2219,7 @@ session_make(struct output_device *device, int callback_id)
+ 	goto error;
+     }
+ 
+-  session->master_session = master_session_make(&device->quality, extra->use_ptp);
++  session->master_session = master_session_make(&device->quality, extra->use_ptp, device->channel_mix);
+   if (!session->master_session)
+     {
+       DPRINTF(E_LOG, L_AIRPLAY, "Could not attach a master session for device '%s'\n", device->name);
+@@ -1752,6 +2347,12 @@ airplay_metadata_keep_alive_send(struct airplay_session *session)
    sequence_start(AIRPLAY_SEQ_FEEDBACK, session, NULL, "keep_alive");
  }
  
@@ -1093,7 +1338,91 @@ index 4290b75..a4fdafc 100644
  static void
  airplay_metadata_send(struct output_metadata *metadata)
  {
-@@ -1957,6 +2078,7 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1810,10 +2411,10 @@ airplay_volume_from_pct(int volume, const char *name)
+   max_volume = volume_max_get(name);
+ 
+   /* RAOP volume
+-   *  -144.0 is off (not really used since we have no concept of muted/off)
+-   *  0 - 100 maps to -30.0 - 0 (if no max_volume set)
++   *  0 percent is protocol mute (-144.0), so disabled/cut speakers are silent.
++   *  1 - 100 maps to just above -30.0 through 0 (if no max_volume set)
+    */
+-  if (volume >= 0 && volume <= 100)
++  if (volume > 0 && volume <= 100)
+     airplay_volume = -30.0 + ((float)max_volume * (float)volume * 30.0) / (100.0 * AIRPLAY_CONFIG_MAX_VOLUME);
+   else
+     airplay_volume = -144.0;
+@@ -1824,50 +2425,30 @@ airplay_volume_from_pct(int volume, const char *name)
+ static int
+ airplay_volume_to_pct(struct output_device *device, const char *volstr)
+ {
+-  float airplay_volume;
++  char *end;
++  float protocol_volume;
+   float volume;
+-  int max_volume;
+-
+-  airplay_volume = atof(volstr);
++  int max_volume = volume_max_get(device->name);
+ 
+-  if ((airplay_volume == 0.0 && volstr[0] != '0') || airplay_volume > 0.0)
+-    {
+-      DPRINTF(E_LOG, L_AIRPLAY, "AirPlay device volume is invalid: '%s'\n", volstr);
+-      return -1;
+-    }
+-
+-  if (airplay_volume <= -30.0)
+-    {
+-      return 0; // -144.0 is muted
+-    }
++  if (!volstr || max_volume < 1 || max_volume > AIRPLAY_CONFIG_MAX_VOLUME)
++    return -1;
+ 
+-  max_volume = volume_max_get(device->name);
++  protocol_volume = strtof(volstr, &end);
++  if (end == volstr || !isfinite(protocol_volume) || protocol_volume > 0.0f)
++    return -1;
++  while (isspace((unsigned char)*end))
++    end++;
++  if (*end)
++    return -1;
+ 
+-/*
+-  This is an attempt at scaling the input volume that didn't really work for all
+-  speakers (e.g. my Sony), but I'm leaving it here in case it should be a config
+-  option some time
+-
+-  // If the input volume is -25 and we are playing at -20, then we only want the
+-  // resulting volume to be -25 if there is no volume scaling. If the scaling is
+-  // set to say 20% then we want the resulting volume to be -21, i.e. 20% of the
+-  // change. Expressed as an equation:
+-  //   a_r = a_0 + m/M * (a_i - a_0)     - where a_0 is the current airplay volume, a_i is the input and a_r is the scaled result
+-  //
+-  // Since current volume (device->volume) is measured on the 0-100 scale, and the
+-  // result of this func should also be on that scale, we have the following two
+-  // relationships (the first is also found in _from_pct() above):
+-  //   a_0 = -30 + m/M * 30/100 * v_0    - where v_0 is device->volume
+-  //   v_r = M/m * 100 * (1 + a_r / 30)  - converts a_r to v_r which is [0-100]
+-  //
+-  // Solving these three equations gives this:
+-  volume_base = 100.0 * (1.0 + airplay_volume / 30.0);
+-  volume = (float)device->volume * (1.0 - (float)max_volume/AIRPLAY_CONFIG_MAX_VOLUME) + volume_base;
++  if (protocol_volume <= -30.0f)
++    return 0; // Includes the protocol mute sentinel, -144.0.
+ 
+-*/
+-  // RAOP volume: -144.0 is off, -30.0 - 0 scaled by max_volume maps to 0 - 100
+-  volume = (100.0 * (airplay_volume / 30.0 + 1.0) * AIRPLAY_CONFIG_MAX_VOLUME / (float)max_volume);
+-  return MAX(0, MIN(100, (int)volume));
++  volume = 100.0f * (protocol_volume / 30.0f + 1.0f)
++    * AIRPLAY_CONFIG_MAX_VOLUME / (float)max_volume;
++  // Round the inverse. Truncating makes ordinary serialized values such as
++  // -29.7 report 0 rather than 1 and lets status polls pull sliders backward.
++  return (int)lroundf(MAX(0.0f, MIN(100.0f, volume)));
+ }
+ 
+ /* Volume in [0 - 100] */
+@@ -1957,6 +2538,7 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
    size_t buf_len;
    ssize_t sent;
    int ret;
@@ -1101,7 +1430,7 @@ index 4290b75..a4fdafc 100644
  
    if (!session)
      return -1;
-@@ -1968,6 +2090,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1968,6 +2550,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
  	return -1;
  
        sent = send(session->server_fd, buf, buf_len, 0);
@@ -1110,7 +1439,7 @@ index 4290b75..a4fdafc 100644
        free(buf);
      }
    else
-@@ -1975,11 +2099,39 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1975,11 +2559,42 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
        buf = pkt->data;
        buf_len = pkt->data_len;
        sent = send(session->server_fd, buf, buf_len, 0);
@@ -1141,9 +1470,12 @@ index 4290b75..a4fdafc 100644
 +                }
 +              int64_t elapsed_ns = ((int64_t)now.tv_sec - session->send_blocked_since.tv_sec) * 1000000000
 +                                 + now.tv_nsec - session->send_blocked_since.tv_nsec;
-+              // Well inside the 700ms presentation buffer. Persistent failure
-+              // still takes the normal reconnect path rather than going silent.
-+              if (elapsed_ns >= 0 && elapsed_ns < 1500000000)
++              // The grace can exceed the presentation lead. It avoids tearing
++              // down the session for a brief local Wi-Fi queue stall; audible
++              // delivery during that stall is not guaranteed. 1.5 s was too
++              // short: a 2 s queue stall on 2026-10-19 14:53 failed both
++              // receivers and cost ~40 s of reconnects for a 2 s gap.
++              if (elapsed_ns >= 0 && elapsed_ns < (int64_t)AIRPLAY_SEND_BLOCKED_GRACE_MS * 1000000)
 +                return -1;
 +            }
 +        }
@@ -1151,7 +1483,7 @@ index 4290b75..a4fdafc 100644
  
        // Can't free it right away, it would make the ->next in the calling
        // master_session and session loops invalid
-@@ -1988,10 +2140,46 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1988,10 +2603,46 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
      }
    else if (sent != buf_len)
      {
@@ -1198,7 +1530,7 @@ index 4290b75..a4fdafc 100644
  /*
    DPRINTF(E_DBG, L_AIRPLAY, "RTP PACKET seqnum %u, rtptime %u, payload 0x%x, pktbuf_s %zu\n",
      session->master_session->rtp_session->seqnum,
-@@ -2038,43 +2226,136 @@ control_packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -2038,43 +2689,142 @@ control_packet_send(struct airplay_session *session, struct rtp_packet *pkt)
  static void
  packets_resend(struct airplay_session *session, uint16_t seqnum, int len)
  {
@@ -1211,6 +1543,7 @@ index 4290b75..a4fdafc 100644
 +  int sent = 0;
 +  int suppressed = 0;
    bool pkt_missing = false;
++  bool send_failed = false;
 +  int64_t elapsed_ms;
 +  int64_t age_samples;
 +  int64_t lead_samples;
@@ -1225,8 +1558,7 @@ index 4290b75..a4fdafc 100644
 +    return;
 +  if (len > AIRPLAY_RESEND_MAX_LEN)
 +    len = AIRPLAY_RESEND_MAX_LEN;
- 
--  rtp_session = session->master_session->rtp_session;
++
 +  clock_gettime(CLOCK_MONOTONIC, &now);
 +
 +  // Refill retransmit token bucket.
@@ -1247,7 +1579,8 @@ index 4290b75..a4fdafc 100644
 +	  session->resend_tokens_ts = now;
 +	}
 +    }
-+
+ 
+-  rtp_session = session->master_session->rtp_session;
 +  // Duplicate / overlapping request within the dedup window — Bluesound will
 +  // re-ask when a resend is still in flight; honouring every copy doubles
 +  // UDP load on the live audio path.
@@ -1296,8 +1629,6 @@ index 4290b75..a4fdafc 100644
        pkt = rtp_packet_get(rtp_session, s);
 -      if (pkt)
 -	packet_send(session, pkt);
--      else
--	pkt_missing = true;
 +      if (!pkt)
 +	{
 +	  pkt_missing = true;
@@ -1322,20 +1653,26 @@ index 4290b75..a4fdafc 100644
 +	  break;
 +	}
 +
-+      packet_send(session, pkt);
++      if (packet_send(session, pkt) < 0)
++        send_failed = true;
+       else
+-	pkt_missing = true;
++        sent++;
 +      session->resend_tokens -= 1.0;
-+      sent++;
-     }
- 
++    }
++
 +  session->retransmit_packets_window += sent;
 +  session->retransmit_suppressed_window += suppressed;
-+  // Record the requested range (not only what we sent) so a re-ask for the
-+  // same gap within the dedup window is dropped even if age-gating skipped
-+  // some of the packets.
-+  session->resend_last_seq = seqnum;
-+  session->resend_last_len = (uint16_t)len;
-+  session->resend_last_ts = now;
-+
++  // Age/history-gated requests remain deduplicated, but a failed local send
++  // must leave its range eligible for the receiver's next retry. Attempts
++  // still consume tokens, so repeated queue failures cannot bypass the cap.
++  if (!send_failed)
++    {
++      session->resend_last_seq = seqnum;
++      session->resend_last_len = (uint16_t)len;
++      session->resend_last_ts = now;
+     }
+ 
    if (pkt_missing)
 -    DPRINTF(E_WARN, L_AIRPLAY, "Device '%s' retransmit request for seqnum %" PRIu16 " (len %d) is outside buffer range (next seqnum %" PRIu16 ", len %zu)\n",
 -      session->devname, seqnum, len, rtp_session->seqnum, rtp_session->pktbuf_len);
@@ -1354,7 +1691,7 @@ index 4290b75..a4fdafc 100644
  }
  
  static int
-@@ -2162,6 +2443,10 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2162,6 +2912,10 @@ packets_sync_send(struct airplay_master_session *ams)
    struct airplay_session *session;
    struct timespec ts;
    bool is_sync_time;
@@ -1365,7 +1702,7 @@ index 4290b75..a4fdafc 100644
  
    // Check if it is time send a sync packet to sessions that are already running
    is_sync_time = rtp_sync_is_time(ams->rtp_session);
-@@ -2177,6 +2462,24 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2177,6 +2931,24 @@ packets_sync_send(struct airplay_master_session *ams)
        cur_stamp = ams->cur_stamp;
  
        // Apply user configured offset
@@ -1390,7 +1727,7 @@ index 4290b75..a4fdafc 100644
        cur_stamp.pos -= session->offset_samples;
  
        // A device has joined and should get an init sync packet
-@@ -2193,6 +2496,43 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2193,6 +2965,43 @@ packets_sync_send(struct airplay_master_session *ams)
  	{
  	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x80);
  	  control_packet_send(session, sync_pkt);
@@ -1434,23 +1771,44 @@ index 4290b75..a4fdafc 100644
  	}
      }
  }
-@@ -3097,6 +3437,15 @@ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session
+@@ -3035,6 +3844,26 @@ response_handler_record(struct evrtsp_request *req, struct airplay_session *sess
+   return AIRPLAY_SEQ_CONTINUE;
+ }
+ 
++// The player event loop serves every speaker. A full UDP queue must return
++// EAGAIN to packet_send rather than blocking that shared playback clock.
++static int
++data_socket_prepare(struct airplay_session *session)
++{
++  int sndbuf = 512 * 1024;
++
++  if (evutil_make_socket_nonblocking(session->server_fd) < 0)
++    {
++      DPRINTF(E_LOG, L_AIRPLAY, "Could not make data socket nonblocking for '%s': %s\n",
++        session->devname, strerror(errno));
++      return -1;
++    }
++
++  if (setsockopt(session->server_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0)
++    DPRINTF(E_WARN, L_AIRPLAY, "Could not raise SO_SNDBUF on data socket for '%s': %s\n",
++      session->devname, strerror(errno));
++  return 0;
++}
++
+ static enum airplay_seq_type
+ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session *session)
+ {
+@@ -3097,6 +3926,9 @@ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session
        goto error;
      }
  
-+  // DALI: enlarge the UDP send buffer so a short retransmit burst (or a
-+  // timer catch-up of a few packets) does not locally drop live audio.
-+  {
-+    int sndbuf = 512 * 1024;
-+    if (setsockopt(session->server_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0)
-+      DPRINTF(E_WARN, L_AIRPLAY, "Could not raise SO_SNDBUF on data socket for '%s': %s\n",
-+	session->devname, strerror(errno));
-+  }
++  if (data_socket_prepare(session) < 0)
++    goto error;
 +
    session->state = AIRPLAY_STATE_SETUP;
  
    plist_free(response);
-@@ -3623,14 +3972,14 @@ static struct airplay_seq_definition airplay_seq_definition[] =
+@@ -3623,14 +4455,14 @@ static struct airplay_seq_definition airplay_seq_definition[] =
    { AIRPLAY_SEQ_STOP, session_success, session_failure },
    { AIRPLAY_SEQ_FAILURE, session_success, session_failure},
    { AIRPLAY_SEQ_PIN_START, session_success, session_failure },
@@ -1467,29 +1825,58 @@ index 4290b75..a4fdafc 100644
  };
  
  // The size of the second array dimension MUST at least be the size of largest
-@@ -3816,7 +4165,20 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
+@@ -3669,7 +4501,7 @@ static struct airplay_seq_request airplay_seq_request[][7] =
+     { AIRPLAY_SEQ_PIN_START, "PIN start", EVRTSP_REQ_POST, payload_make_pin_start, response_handler_pin_start, NULL, "/pair-pin-start", false },
+   },
+   {
+-    { AIRPLAY_SEQ_SEND_VOLUME, "SET_PARAMETER (volume)", EVRTSP_REQ_SET_PARAMETER, payload_make_set_volume, NULL, "text/parameters", NULL, true },
++    { AIRPLAY_SEQ_SEND_VOLUME, "SET_PARAMETER (volume)", EVRTSP_REQ_SET_PARAMETER, payload_make_set_volume, NULL, "text/parameters", NULL, false },
+   },
+   {
+     { AIRPLAY_SEQ_SEND_TEXT, "SET_PARAMETER (text)", EVRTSP_REQ_SET_PARAMETER, payload_make_send_text, NULL, "application/x-dmap-tagged", NULL, true },
+@@ -3816,7 +4648,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
  
    ret = evrtsp_make_request(session->ctrl, req, cur_request->rtsp_type, uri);
    if (ret < 0)
 -    goto error;
 +    {
-+      // DALI patch (crash fix): evrtsp_make_request TAILQ-inserts req on
-+      // ctrl->requests BEFORE connecting, and a synchronous connect() failure
-+      // (EHOSTDOWN/EHOSTUNREACH to a sleeping receiver with a negative route
-+      // entry) returns -1 WITHOUT unlinking it. Ownership is therefore with the
-+      // connection: evrtsp_connection_free() will free it during the session
-+      // teardown that deferred_session_failure() schedules. Freeing it here too
-+      // (the old `goto error` path) left a dangling TAILQ node — the freed
-+      // block got reused, and evrtsp_connection_free's queue walk stored
-+      // through the garbage next-pointer: the 2026-08-01 SIGSEGV at
-+      // evrtsp_connection_free+160 (crash report owntone-2026-08-01-134941).
++      // evrtsp_make_request takes ownership even on failure. It removes and
++      // frees a failed enqueue, so a retained media session cannot dispatch a
++      // request whose sequence context has already been freed.
 +      req = NULL;
 +      goto error;
 +    }
  
    evrtsp_connection_set_closecb(session->ctrl, NULL, NULL);
  
-@@ -4276,6 +4638,7 @@ airplay_write(struct output_buffer *obuf)
+@@ -3830,11 +4668,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
+   if (req)
+     evrtsp_request_free(req);
+ 
+-  // Sets status to FAILED, gives status to player and frees session. Must be
+-  // deferred, otherwise sequence_start() could invalidate the session, meaning
+-  // any dereference of the session by the caller after sequence_start() would
+-  // segfault.
+-  deferred_session_failure(session);
++  // Defer completion until the caller has registered its pending callback.
++  // Volume-control failure has the same media-preserving policy whether the
++  // request timed out or could not be queued/connected in the first place.
++  if (seq_ctx->on_error == volume_command_failure)
++    deferred_volume_failure(session);
++  else
++    deferred_session_failure(session);
+ 
+   free(seq_ctx);
+ }
+@@ -4257,6 +5097,7 @@ airplay_write(struct output_buffer *obuf)
+ 	  while (evbuffer_get_length(ams->input_buffer) >= ams->rawbuf_size)
+ 	    {
+ 	      evbuffer_remove(ams->input_buffer, ams->rawbuf, ams->rawbuf_size);
++	      channel_mix_process(ams);
+ 	      ams->input_buffer_samples -= ams->samples_per_packet;
+ 
+ 	      packets_send(ams);
+@@ -4276,6 +5117,7 @@ airplay_write(struct output_buffer *obuf)
  	evtimer_add(keep_alive_timer, &keep_alive_tv);
  
        session->state = AIRPLAY_STATE_STREAMING;
@@ -1498,10 +1885,18 @@ index 4290b75..a4fdafc 100644
      }
  }
 diff --git a/src/outputs/raop.c b/src/outputs/raop.c
-index 89c00e9..65e9e1c 100644
+index 89c00e9..6fd2582 100644
 --- a/src/outputs/raop.c
 +++ b/src/outputs/raop.c
-@@ -2576,11 +2576,49 @@ raop_metadata_startup_send(struct raop_session *rs)
+@@ -42,6 +42,7 @@
+ #include <stdint.h>
+ #include <inttypes.h>
+ #include <math.h>
++#include <ctype.h>
+ #include <errno.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -2576,11 +2577,49 @@ raop_metadata_startup_send(struct raop_session *rs)
    return raop_metadata_send_generic(rs, raop_cur_metadata, false);
  }
  
@@ -1552,6 +1947,65 @@ index 89c00e9..65e9e1c 100644
  
    raop_cur_metadata->startup = false;
  
+@@ -2623,10 +2662,10 @@ raop_volume_from_pct(int volume, struct output_device *device)
+   float raop_volume;
+ 
+   /* RAOP volume
+-   *  -144.0 is off (not really used since we have no concept of muted/off)
+-   *  0 - 100 maps to -30.0 - 0 (if no max_volume set)
++   *  0 percent is protocol mute (-144.0), so disabled/cut speakers are silent.
++   *  1 - 100 maps to just above -30.0 through 0 (if no max_volume set)
+    */
+-  if (volume >= 0 && volume <= 100)
++  if (volume > 0 && volume <= 100)
+     raop_volume = -30.0 + ((float)device->max_volume * (float)volume * 30.0) / (100.0 * RAOP_CONFIG_MAX_VOLUME);
+   else
+     raop_volume = -144.0;
+@@ -2637,25 +2676,30 @@ raop_volume_from_pct(int volume, struct output_device *device)
+ static int
+ raop_volume_to_pct(struct output_device *device, const char *volstr)
+ {
+-  float raop_volume;
++  char *end;
++  float protocol_volume;
+   float volume;
++  int max_volume = device->max_volume;
+ 
+-  raop_volume = atof(volstr);
++  if (!volstr || max_volume < 1 || max_volume > RAOP_CONFIG_MAX_VOLUME)
++    return -1;
+ 
+-  if ((raop_volume == 0.0 && volstr[0] != '0') || raop_volume > 0.0)
+-    {
+-      DPRINTF(E_LOG, L_RAOP, "RAOP device volume is invalid: '%s'\n", volstr);
+-      return -1;
+-    }
++  protocol_volume = strtof(volstr, &end);
++  if (end == volstr || !isfinite(protocol_volume) || protocol_volume > 0.0f)
++    return -1;
++  while (isspace((unsigned char)*end))
++    end++;
++  if (*end)
++    return -1;
+ 
+-  if (raop_volume <= -30.0)
+-    {
+-      return 0;
+-    }
++  if (protocol_volume <= -30.0f)
++    return 0; // Includes the protocol mute sentinel, -144.0.
+ 
+-  // RAOP volume: -144.0 is off, -30.0 - 0 scaled by max_volume maps to 0 - 100
+-  volume = (100.0 * (raop_volume / 30.0 + 1.0) * RAOP_CONFIG_MAX_VOLUME / (float)device->max_volume);
+-  return MAX(0, MIN(100, (int)volume));
++  volume = 100.0f * (protocol_volume / 30.0f + 1.0f)
++    * RAOP_CONFIG_MAX_VOLUME / (float)max_volume;
++  // Round the inverse. Truncating makes ordinary serialized values such as
++  // -29.7 report 0 rather than 1 and lets status polls pull sliders backward.
++  return (int)lroundf(MAX(0.0f, MIN(100.0f, volume)));
+ }
+ 
+ static int
 diff --git a/src/outputs/rtp_common.c b/src/outputs/rtp_common.c
 index 5b3d418..b1b05ea 100644
 --- a/src/outputs/rtp_common.c
@@ -1576,10 +2030,37 @@ index 5b3d418..b1b05ea 100644
    return session;
  }
 diff --git a/src/player.c b/src/player.c
-index f9ce616..12c320d 100644
+index f9ce616..c5427da 100644
 --- a/src/player.c
 +++ b/src/player.c
-@@ -118,7 +118,7 @@
+@@ -58,6 +58,12 @@
+ #include <stdint.h>
+ #include <errno.h>
+ #include <time.h>
++#ifdef __APPLE__
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
++#include <pthread/qos.h>
++#endif
+ #include <pthread.h>
+ 
+ #ifdef HAVE_TIMERFD
+@@ -115,10 +121,21 @@
+ // (value is in milliseconds)
+ #define PLAYER_WRITE_BEHIND_MAX 1500
+ 
++// DALI patch: a scheduler stall shorter than this is repaid by the paced
++// catch-up (three reads per callback) instead of being discarded. Discarding it
++// left pts and the input buffer that far behind real time for hours, because
++// only the 100 ppm slew remained to correct it (measured 1.2-2.5 s lags on
++// 2026-10-18). Longer gaps (sleep, debugger) are still dropped.
++#define PLAYER_STALL_REPAY_MAX_MS 5000
++
++// DALI patch: a pts lag above this, with no timer debt outstanding, is handed
++// to the catch-up loop as debt. Smaller lags keep the gentle 100 ppm slew.
++#define PLAYER_PTS_BEHIND_REPAY_MS 250
++
  // If a speaker fails during playback we try to bring it back by reconnecting
  // after this number of seconds. When this feature was added, we had an issue
  // with Homepods and ATV4's dropping connections, so it is also a workaround.
@@ -1588,7 +2069,16 @@ index f9ce616..12c320d 100644
  
  // Shorthand condition for outputs_start and outputs_device_start, both need to
  // know if they should only probe the device, or fully start it.
-@@ -239,6 +239,10 @@ struct player_source
+@@ -155,6 +172,8 @@ struct speaker_attr_param
+   struct media_quality quality;
+   enum media_format format;
+   int offset_ms;
++  int channel_mix;
++  bool rear_direct;
+ 
+   int audio_fd;
+   int metadata_fd;
+@@ -239,6 +258,10 @@ struct player_source
    // This should at any time match the millisecond position of the media that is
    // coming out of your device. Will be 0 during initial buffering.
    uint32_t pos_ms;
@@ -1599,7 +2089,7 @@ index f9ce616..12c320d 100644
  
    // How many samples the outputs buffer before playing (=delay)
    int output_buffer_samples;
-@@ -261,6 +265,9 @@ struct player_session
+@@ -261,6 +284,9 @@ struct player_session
    // It will be equal to:
    // pts = start_ts + ticks_elapsed * player_tick_interval
    struct timespec pts;
@@ -1609,7 +2099,7 @@ index f9ce616..12c320d 100644
  
    // Equals current number of samples written to outputs
    uint32_t pos;
-@@ -313,6 +320,10 @@ static int clear_queue_on_stop_disabled;
+@@ -313,6 +339,10 @@ static int clear_queue_on_stop_disabled;
  
  // Player status
  static enum play_status player_state;
@@ -1620,7 +2110,7 @@ index f9ce616..12c320d 100644
  static enum repeat_mode repeat;
  static char shuffle;
  static char consume;
-@@ -327,6 +338,17 @@ static struct event *pb_timer_ev;
+@@ -327,6 +357,33 @@ static struct event *pb_timer_ev;
  
  // Time between ticks, i.e. time between when playback_cb() is invoked
  static struct timespec player_tick_interval;
@@ -1635,10 +2125,26 @@ index f9ce616..12c320d 100644
 +static uint64_t pb_tick_window_bursts;
 +static uint64_t pb_tick_window_frames_smoothed;
 +static uint64_t pb_tick_window_debt_peak_ns;
++// DALI patch: live pipe audio that queued while the player was not reading.
++// The input keeps reading the pipe while speakers start (or while an underrun
++// refills the whole 2.18 s input buffer before playback resumes). When the
++// timer starts, that audio is seconds old, and since the player then reads
++// exactly in real time it would stay that late for the rest of the session:
++// measured 28 Nov 2026, the room played 2.4 s after the Mac while DALI told
++// the browser 1.0 s. Pipe input older than PB_LIVE_KEEP_MS is dropped when the
++// timer starts and for PB_LIVE_TRIM_WINDOW_MS after (the OS pipe can still hold
++// up to ~0.37 s that the input moves over a little later). Only pipes.
++#define PB_LIVE_KEEP_MS 60
++#define PB_LIVE_TRIM_SLACK_MS 40
++#define PB_LIVE_TRIM_WINDOW_MS 2000
++static struct timespec pb_live_trim_until;
++static uint64_t pb_live_trim_total_ms;
++static uint64_t pb_input_buffered_ms(void);
++static void pb_live_trim(const char *why);
  // Timer resolution
  static struct timespec player_timer_res;
  
-@@ -855,6 +877,7 @@ session_update_read_start(uint32_t seek_ms)
+@@ -855,6 +912,7 @@ session_update_read_start(uint32_t seek_ms)
      return;
  
    pb_session.reading_now->pos_ms     = seek_ms;
@@ -1646,7 +2152,7 @@ index f9ce616..12c320d 100644
    pb_session.reading_now->seek_ms    = seek_ms;
    pb_session.reading_now->read_start = pb_session.pos;
  
-@@ -864,7 +887,7 @@ session_update_read_start(uint32_t seek_ms)
+@@ -864,7 +922,7 @@ session_update_read_start(uint32_t seek_ms)
  static inline void
  session_update_read(int nsamples)
  {
@@ -1655,7 +2161,7 @@ index f9ce616..12c320d 100644
  
    // Did we just complete our first read? Then set the start timestamp
    if (pb_session.start_ts.tv_sec == 0)
-@@ -881,11 +904,13 @@ session_update_read(int nsamples)
+@@ -881,11 +939,13 @@ session_update_read(int nsamples)
    if (!pb_session.playing_now->quality.sample_rate)
      return;
  
@@ -1672,7 +2178,7 @@ index f9ce616..12c320d 100644
  }
  
  static void
-@@ -928,9 +953,71 @@ session_update_read_quality(struct media_quality *quality)
+@@ -928,9 +988,94 @@ session_update_read_quality(struct media_quality *quality)
  static void
  session_update_read_ts(struct timespec *ts)
  {
@@ -1705,11 +2211,34 @@ index f9ce616..12c320d 100644
 +
 +  if (clock_gettime(CLOCK_MONOTONIC, &now_ts) < 0)
 +    goto out;
+ 
++  // Not anchored yet: the first read sets pts from start_ts.
++  if (pb_session.pts.tv_sec == 0 && pb_session.pts.tv_nsec == 0)
++    goto out;
 +
 +  if (timespec_cmp(pb_session.pts, now_ts) <= 0)
 +    {
 +      diff = timespec_sub(now_ts, pb_session.pts);
 +      diff_ms = (int64_t)diff.tv_sec * 1000 + diff.tv_nsec / 1000000;
++      // A large lag after the timer debt is paid means audio is still queued
++      // that the room should already be playing. Hand it to the paced
++      // catch-up, which advances pts only as real audio is read. Beyond the
++      // repay window the queued audio cannot exist any more: re-anchor.
++      if (diff_ms > PLAYER_PTS_BEHIND_REPAY_MS && pb_tick_debt_ns <= 20000000ULL)
++	{
++	  if (diff_ms > PLAYER_STALL_REPAY_MAX_MS)
++	    {
++	      DPRINTF(E_LOG, L_PLAYER, "AI event=pts_reanchor_behind lag_ms=%" PRIi64 "\n", diff_ms);
++	      pb_session.pts = now_ts;
++	    }
++	  else
++	    {
++	      DPRINTF(E_LOG, L_PLAYER, "AI event=pts_repay_behind lag_ms=%" PRIi64 "\n", diff_ms);
++	      pb_tick_debt_ns += (uint64_t)diff_ms * 1000000ULL;
++	    }
++	  pb_session.last_pts_slew_ts = now_ts;
++	  goto out;
++	}
 +      if (pb_session.last_pts_slew_ts.tv_sec != 0)
 +	{
 +	  elapsed = timespec_sub(now_ts, pb_session.last_pts_slew_ts);
@@ -1728,7 +2257,7 @@ index f9ce616..12c320d 100644
 +	pb_session.last_pts_slew_ts = now_ts;
 +      goto out;
 +    }
- 
++
 +  diff = timespec_sub(pb_session.pts, now_ts);
 +  diff_ms = (int64_t)diff.tv_sec * 1000 + diff.tv_nsec / 1000000;
 +  if (diff_ms < PTS_AHEAD_DEADBAND_MS)
@@ -1745,7 +2274,7 @@ index f9ce616..12c320d 100644
  }
  
  static void
-@@ -947,7 +1034,10 @@ static void
+@@ -947,7 +1092,10 @@ static void
  session_update_play_metadata(struct input_metadata *metadata)
  {
    if (metadata->pos_is_updated)
@@ -1757,7 +2286,7 @@ index f9ce616..12c320d 100644
    if (metadata->len_ms)
      pb_session.playing_now->len_ms = metadata->len_ms;
  }
-@@ -961,6 +1051,17 @@ session_restart(void)
+@@ -961,6 +1109,17 @@ session_restart(void)
    pb_session.pts.tv_nsec = 0;
    pb_session.read_deficit = 0;
    pb_session.metadata_sent = 0;
@@ -1775,7 +2304,7 @@ index f9ce616..12c320d 100644
  }
  
  static void
-@@ -1272,7 +1373,10 @@ static void
+@@ -1272,7 +1431,10 @@ static void
  playback_cb(int fd, short what, void *arg)
  {
    struct timespec ts;
@@ -1786,7 +2315,7 @@ index f9ce616..12c320d 100644
    int nbytes;
    int nsamples;
    int i;
-@@ -1280,6 +1384,7 @@ playback_cb(int fd, short what, void *arg)
+@@ -1280,20 +1442,162 @@ playback_cb(int fd, short what, void *arg)
  
    // Check if we missed any timer expirations
    overrun = 0;
@@ -1794,15 +2323,27 @@ index f9ce616..12c320d 100644
  #ifdef HAVE_TIMERFD
    ret = read(fd, &overrun, sizeof(overrun));
    if (ret <= 0)
-@@ -1287,13 +1392,134 @@ playback_cb(int fd, short what, void *arg)
+     DPRINTF(E_LOG, L_PLAYER, "Error reading timer\n");
    else if (overrun > 0)
-     overrun--;
- #else
+-    overrun--;
+-#else
 -  ret = timer_getoverrun(pb_timer);
 -  if (ret < 0)
 -    DPRINTF(E_LOG, L_PLAYER, "Error getting timer overrun\n");
--  else
++    {
++      // Previously deferred Linux ticks must be repaid too, rather than
++      // accumulating forever while only the new timerfd expiration is read.
++      if (player_tick_interval.tv_nsec > 0)
++        {
++          overrun += pb_tick_debt_ns / (uint64_t)player_tick_interval.tv_nsec;
++          pb_tick_debt_ns %= (uint64_t)player_tick_interval.tv_nsec;
++        }
++      overrun--;
++    }
+   else
 -    overrun = ret;
++    skip_tick = true;
++#else
 +  // DALI patch — THE FIX FOR THE BUFFER RATCHET. Read before touching.
 +  //
 +  // On macOS there is no timerfd; misc.c backs timer_settime() with
@@ -1838,10 +2379,10 @@ index f9ce616..12c320d 100644
 +            struct timespec el = timespec_sub(tick_now, pb_tick_last);
 +            uint64_t el_ns = (uint64_t)el.tv_sec * 1000000000ULL + (uint64_t)el.tv_nsec;
 +
-+            // A pause/resume or a debugger stop can hand us a huge gap; that is
-+            // not audio we owe anyone, so discard it rather than reading a
-+            // burst. One second of catch-up is already far more than any real
-+            // scheduling hiccup.
++            // A sleep or a debugger stop can hand us a huge gap; that is not
++            // audio we owe anyone, so a gap of PLAYER_STALL_REPAY_MAX_MS or
++            // more is discarded rather than read. (Pause/resume and restarts
++            // clear pb_tick_last, so they never reach this accounting.)
 +            //
 +            // Wall time is authoritative for the TOTAL number of reads. libevent
 +            // may deliver accumulated SIGALRM callbacks back-to-back; consuming
@@ -1849,10 +2390,18 @@ index f9ce616..12c320d 100644
 +            // wall-clock catch-up reads double-counted those ticks and drained a
 +            // real-time pipe by 8–10%. Send at most three reads now and preserve
 +            // the remainder as debt for later callbacks.
-+            if (el_ns < 1000000000ULL)
++            //
++            // A stall of up to PLAYER_STALL_REPAY_MAX_MS is still audio the
++            // room is owed: the producer kept writing in real time, so the
++            // input holds it. Repay it at the same paced rate rather than
++            // dropping the debt, which used to leave pts permanently behind.
++            if (el_ns < (uint64_t)PLAYER_STALL_REPAY_MAX_MS * 1000000ULL)
 +              {
 +                uint64_t reads_due;
 +                uint64_t reads_now;
++
++                if (el_ns >= 1000000000ULL)
++                  DPRINTF(E_LOG, L_PLAYER, "AI event=timer_stall gap_ms=%" PRIu64 " repaying\n", el_ns / 1000000ULL);
 +
 +                pb_tick_debt_ns += el_ns;
 +                reads_due = pb_tick_debt_ns / tick_ns;
@@ -1912,11 +2461,12 @@ index f9ce616..12c320d 100644
 +        {
 +          DPRINTF(E_LOG, L_PLAYER,
 +            "AI event=timer_health burst_events=%" PRIu64 " max_raw_ticks=%" PRIu64
-+            " frames_deferred=%" PRIu64 " debt_ms=%" PRIu64 " debt_peak_ms=%" PRIu64 " clock=%s\n",
++            " frames_deferred=%" PRIu64 " debt_ms=%" PRIu64 " debt_peak_ms=%" PRIu64 " clock=%s input_ms=%" PRIu64 "\n",
 +            pb_tick_window_bursts, pb_tick_window_max_raw,
 +            pb_tick_window_frames_smoothed, pb_tick_debt_ns / 1000000ULL,
 +            pb_tick_window_debt_peak_ns / 1000000ULL,
-+            pb_session.pts.tv_sec == 0 ? "unanchored" : "anchored");
++            pb_session.pts.tv_sec == 0 ? "unanchored" : "anchored",
++            pb_input_buffered_ms());
 +          pb_tick_health_last = health_now;
 +          pb_tick_window_max_raw = 0;
 +          pb_tick_window_bursts = 0;
@@ -1934,7 +2484,7 @@ index f9ce616..12c320d 100644
    // We are too delayed, probably some output blocked: reset if first overrun or abort if second overrun
    if (overrun > pb_write_deficit_max)
      {
-@@ -1317,7 +1543,7 @@ playback_cb(int fd, short what, void *arg)
+@@ -1317,7 +1621,7 @@ playback_cb(int fd, short what, void *arg)
    else
      {
        if (overrun > 1) // An overrun of 1 is no big deal
@@ -1943,7 +2493,29 @@ index f9ce616..12c320d 100644
  
        pb_write_recovery = false;
      }
-@@ -1372,6 +1598,17 @@ playback_cb(int fd, short what, void *arg)
+@@ -1326,6 +1630,9 @@ playback_cb(int fd, short what, void *arg)
+   session_dump(true);
+ #endif
+ 
++  // DALI patch: see PB_LIVE_KEEP_MS.
++  pb_live_trim("settle");
++
+   // The pessimistic approach: Assume you won't get anything, then anything that
+   // comes your way is a positive surprise.
+   pb_session.read_deficit += (1 + overrun) * pb_session.bufsize;
+@@ -1344,6 +1651,11 @@ playback_cb(int fd, short what, void *arg)
+ 	}
+       if (nbytes == 0)
+ 	{
++	  // DALI patch: catch-up found the input empty, so the audio it was
++	  // repaying is not there. Stop pressing for it; a real remaining lag is
++	  // re-measured from pts at the next pipe marker.
++	  if (overrun > 0)
++	    pb_tick_debt_ns = 0;
+ 	  break;
+ 	}
+ 
+@@ -1372,6 +1684,17 @@ playback_cb(int fd, short what, void *arg)
  	}
      }
  
@@ -1961,7 +2533,7 @@ index f9ce616..12c320d 100644
    if (pb_session.read_deficit_max && pb_session.read_deficit > pb_session.read_deficit_max)
      {
        DPRINTF(E_LOG, L_PLAYER, "Source is not providing sufficient data, temporarily suspending playback (deficit=%zu/%zu bytes)\n",
-@@ -1507,13 +1744,23 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
+@@ -1507,13 +1830,23 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
  
        // The device can fail outside of playback, e.g. if it disconnects after a
        // flush command
@@ -1990,7 +2562,7 @@ index f9ce616..12c320d 100644
  	goto out;
  
        DPRINTF(E_LOG, L_PLAYER, "Attempting reconnection in %d sec to the %s device '%s'\n", PLAYER_SPEAKER_RESURRECT_TIME, device->type_name, device->name);
-@@ -1524,6 +1771,58 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
+@@ -1524,6 +1857,58 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
    else if (status == OUTPUT_STATE_STOPPED)
      {
        DPRINTF(E_INFO, L_PLAYER, "The %s device '%s' stopped\n", device->type_name, device->name);
@@ -2049,7 +2621,176 @@ index f9ce616..12c320d 100644
      }
    else
      {
-@@ -1803,6 +2102,7 @@ pb_session_stop(void)
+@@ -1541,19 +1926,27 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
+ static void
+ device_volume_cb(struct output_device *device, enum output_device_state status)
+ {
++  // A media-preserving control failure must still fail the volume command.
++  // Keep an earlier failure when a command targets more than one output.
++  int retval = commands_exec_returnvalue(cmdbase) < 0 ? -1 : 0;
++
+   if (!device)
+     {
+       DPRINTF(E_LOG, L_PLAYER, "Output device disappeared before command completion!\n");
++      retval = -1;
+       goto out;
+     }
+   else if (status == OUTPUT_STATE_FAILED)
+     {
+       DPRINTF(E_LOG, L_PLAYER, "The %s device '%s' failed during execution of volume command\n", device->type_name, device->name);
++      retval = -1;
+       goto out;
+     }
+ 
+   DPRINTF(E_DBG, L_PLAYER, "Callback from %s device %s to device_volume_cb (status %d)\n", device->type_name, device->name, status);
+ 
++  if (device->volume_control_failed)
++    retval = -1;
+   outputs_device_cb_set(device, device_streaming_cb);
+ 
+  out:
+@@ -1562,7 +1955,7 @@ device_volume_cb(struct output_device *device, enum output_device_state status)
+   if (outputs_sessions_count() == 0)
+     pb_suspend();
+ 
+-  commands_exec_end(cmdbase, 0);
++  commands_exec_end(cmdbase, retval);
+ }
+ 
+ static void
+@@ -1681,6 +2074,74 @@ player_pmap(void *p)
+ 
+ /* ------------------------- Internal playback routines --------------------- */
+ 
++static bool
++pb_source_is_pipe(void)
++{
++  return pb_session.reading_now && pb_session.reading_now->data_kind == DATA_KIND_PIPE;
++}
++
++// The quality is only known once the player has read the input's first
++// quality marker, so a fresh start trims from its second tick on.
++static bool
++pb_source_is_live_pipe(void)
++{
++  return pb_source_is_pipe()
++    && pb_session.quality.sample_rate > 0 && pb_session.quality.channels > 0
++    && pb_session.quality.bits_per_sample > 0;
++}
++
++static uint64_t
++pb_input_buffered_ms(void)
++{
++  size_t per_sec;
++
++  if (!pb_source_is_live_pipe())
++    return 0;
++  per_sec = STOB((size_t)pb_session.quality.sample_rate, pb_session.quality.bits_per_sample, pb_session.quality.channels);
++  return per_sec ? (uint64_t)input_buffered_bytes() * 1000 / per_sec : 0;
++}
++
++// See PB_LIVE_KEEP_MS. Called on the player thread only.
++static void
++pb_live_trim(const char *why)
++{
++  struct timespec now;
++  size_t per_sec;
++  size_t frame;
++  size_t keep;
++  size_t dropped;
++  uint64_t dropped_ms;
++
++  if (pb_live_trim_until.tv_sec == 0 || !pb_source_is_pipe())
++    return;
++  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 || timespec_cmp(now, pb_live_trim_until) > 0)
++    {
++      if (pb_live_trim_total_ms > 0)
++	DPRINTF(E_LOG, L_PLAYER, "AI event=live_trim_done dropped_ms=%" PRIu64 " input_ms=%" PRIu64 "\n",
++	  pb_live_trim_total_ms, pb_input_buffered_ms());
++      pb_live_trim_until.tv_sec = 0;
++      pb_live_trim_until.tv_nsec = 0;
++      pb_live_trim_total_ms = 0;
++      return;
++    }
++  if (!pb_source_is_live_pipe())
++    return;
++
++  per_sec = STOB((size_t)pb_session.quality.sample_rate, pb_session.quality.bits_per_sample, pb_session.quality.channels);
++  frame = STOB(1, pb_session.quality.bits_per_sample, pb_session.quality.channels);
++  keep = per_sec * PB_LIVE_KEEP_MS / 1000;
++  if (input_buffered_bytes() <= keep + per_sec * PB_LIVE_TRIM_SLACK_MS / 1000)
++    return;
++
++  dropped = input_drop_oldest(keep, frame);
++  if (dropped == 0)
++    return;
++  dropped_ms = (uint64_t)dropped * 1000 / per_sec;
++  pb_live_trim_total_ms += dropped_ms;
++  DPRINTF(E_LOG, L_PLAYER, "AI event=live_trim why=%s dropped_ms=%" PRIu64 " input_ms=%" PRIu64 "\n",
++    why, dropped_ms, pb_input_buffered_ms());
++}
++
+ static int
+ pb_timer_start(void)
+ {
+@@ -1691,7 +2152,37 @@ pb_timer_start(void)
+   // playback loop has been kicked off, we deactivate them
+   outputs_stop_delayed_cancel();
+ 
++  // DALI patch: time while the timer was stopped (stop, pause, a quick
++  // Stop then Play) is not a scheduler stall. Without this reset a 3 s
++  // Stop/Play was "repaid" as a catch-up burst on 2026-10-19 15:33, which
++  // pushed the RTP timeline ahead of pts and left the Sonos silent.
++  pb_tick_last.tv_sec = 0;
++  pb_tick_last.tv_nsec = 0;
++  pb_tick_debt_ns = 0;
++
++  // DALI patch: see PB_LIVE_KEEP_MS.
++  if (pb_source_is_pipe() && clock_gettime(CLOCK_MONOTONIC, &pb_live_trim_until) == 0)
++    {
++      struct timespec window = { PB_LIVE_TRIM_WINDOW_MS / 1000, (PB_LIVE_TRIM_WINDOW_MS % 1000) * 1000000L };
++      pb_live_trim_until = timespec_add(pb_live_trim_until, window);
++      pb_live_trim_total_ms = 0;
++      // No trim here: after an underrun suspend this runs while the input
++      // thread holds the input buffer lock and waits for us (buffer_full_cb ->
++      // player_playback_start), so touching the buffer deadlocks both threads
++      // and the engine stops answering. The first tick trims instead.
++    }
++
++#ifdef HAVE_TIMERFD
+   ret = event_add(pb_timer_ev, NULL);
++#else
++  // DALI patch: on macOS the tick is a persistent libevent timeout on the
++  // (real-time) player thread. The old SIGALRM/setitimer tick was delivered to
++  // whichever thread the kernel picked, so a busy Mac delayed every tick.
++  {
++    struct timeval tv = { 0, (suseconds_t)(player_tick_interval.tv_nsec / 1000) };
++    ret = event_add(pb_timer_ev, &tv);
++  }
++#endif
+   if (ret < 0)
+     {
+       DPRINTF(E_LOG, L_PLAYER, "Could not add playback timer\n");
+@@ -1705,7 +2196,8 @@ pb_timer_start(void)
+ #ifdef HAVE_TIMERFD
+   ret = timerfd_settime(pb_timer_fd, 0, &tick, NULL);
+ #else
+-  ret = timer_settime(pb_timer, 0, &tick, NULL);
++  (void)tick;
++  ret = 0;
+ #endif
+   if (ret < 0)
+     {
+@@ -1730,7 +2222,7 @@ pb_timer_stop(void)
+ #ifdef HAVE_TIMERFD
+   ret = timerfd_settime(pb_timer_fd, 0, &tick, NULL);
+ #else
+-  ret = timer_settime(pb_timer, 0, &tick, NULL);
++  ret = 0; // libevent timeout, removed by event_del() above
+ #endif
+   if (ret < 0)
+     {
+@@ -1803,6 +2295,7 @@ pb_session_stop(void)
  static void
  pb_abort(void)
  {
@@ -2057,7 +2798,7 @@ index f9ce616..12c320d 100644
    // Immediate stop of all outputs
    outputs_stop(device_streaming_cb);
    outputs_metadata_purge();
-@@ -1984,6 +2284,7 @@ playing_now(void *arg, int *retval)
+@@ -1984,6 +2477,7 @@ playing_now(void *arg, int *retval)
  static enum command_state
  playback_stop(void *arg, int *retval)
  {
@@ -2065,7 +2806,7 @@ index f9ce616..12c320d 100644
    if (player_state == PLAY_STOPPED)
      {
        *retval = 0;
-@@ -2030,6 +2331,7 @@ playback_start_bh(void *arg, int *retval)
+@@ -2030,6 +2524,7 @@ playback_start_bh(void *arg, int *retval)
  
    // We also ask listeners to update speaker/volume state, since it is possible
    // some of the speakers we tried to start responded with failure
@@ -2073,7 +2814,7 @@ index f9ce616..12c320d 100644
    status_update(PLAY_PLAYING, LISTENER_PLAYER | LISTENER_SPEAKER | LISTENER_VOLUME);
  
    *retval = 0;
-@@ -2470,6 +2772,7 @@ playback_pause_bh(void *arg, int *retval)
+@@ -2470,6 +2965,7 @@ playback_pause_bh(void *arg, int *retval)
  static enum command_state
  playback_pause(void *arg, int *retval)
  {
@@ -2081,7 +2822,7 @@ index f9ce616..12c320d 100644
    if (player_state == PLAY_STOPPED)
      {
        *retval = -1;
-@@ -2498,6 +2801,7 @@ playback_pause(void *arg, int *retval)
+@@ -2498,6 +2994,7 @@ playback_pause(void *arg, int *retval)
  static enum command_state
  playback_flush(void *arg, int *retval)
  {
@@ -2089,7 +2830,16 @@ index f9ce616..12c320d 100644
    if (player_state == PLAY_STOPPED)
      {
        *retval = -1;
-@@ -2562,6 +2866,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
+@@ -2551,6 +3048,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
+   spk->relvol = device->relvol;
+   spk->absvol = device->volume;
+   spk->offset_ms = device->offset_ms;
++  spk->channel_mix = device->channel_mix;
++  spk->rear_direct = outputs_rear_direct;
+ 
+   spk->supported_formats = device->supported_formats;
+   // Devices supporting more than one format should at least have default_format set
+@@ -2562,6 +3061,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
      spk->format = device->supported_formats;
  
    spk->selected = OUTPUTS_DEVICE_DISPLAY_SELECTED(device);
@@ -2098,7 +2848,58 @@ index f9ce616..12c320d 100644
  
    spk->has_password = device->has_password;
    spk->has_video = device->has_video;
-@@ -2978,6 +3284,9 @@ speaker_resurrect(void *arg, int *retval)
+@@ -2921,6 +3422,50 @@ speaker_format_set(void *arg, int *retval)
+   return COMMAND_END;
+ }
+ 
++// Runs on the player thread, the same thread that mixes the rear streams.
++static enum command_state
++rear_direct_set(void *arg, int *retval)
++{
++  struct speaker_attr_param *param = arg;
++
++  outputs_rear_direct = param->rear_direct;
++  *retval = 0;
++  return COMMAND_END;
++}
++
++static enum command_state
++speaker_channel_mix_set(void *arg, int *retval)
++{
++  struct speaker_attr_param *param = arg;
++  struct output_device *device;
++
++  if (param->channel_mix < 0 || param->channel_mix > 2)
++    goto error;
++
++  device = outputs_device_get(param->spk_id);
++  if (!device)
++    goto error;
++
++  // Read when the speaker's AirPlay session is set up, so a running session
++  // keeps its mix until it is restarted (same rule as offset_ms).
++  device->channel_mix = param->channel_mix;
++
++  if (player_state == PLAY_PAUSED)
++    *retval = outputs_device_stop(device, device_shutdown_cb);
++  else
++    *retval = 0;
++
++  if (*retval > 0)
++    return COMMAND_PENDING; // async
++
++  return COMMAND_END;
++
++ error:
++  DPRINTF(E_LOG, L_PLAYER, "Error setting channel_mix %d\n", param->channel_mix);
++  *retval = -1;
++  return COMMAND_END;
++}
++
+ static enum command_state
+ speaker_offset_ms_set(void *arg, int *retval)
+ {
+@@ -2978,6 +3523,9 @@ speaker_resurrect(void *arg, int *retval)
        // Playback was suspended by device_streaming_cb() because the speaker was
        // the only one playing. In that case we need to first resume the source,
        // then wait for the speaker to reactivate, and then run bottom half.
@@ -2108,11 +2909,101 @@ index f9ce616..12c320d 100644
        *retval = pb_resume();
        if (*retval < 0)
  	goto out;
+@@ -3661,6 +4209,27 @@ player_speaker_format_set(uint64_t id, enum media_format format)
+   return commands_exec_sync(cmdbase, speaker_format_set, speaker_generic_bh, &param);
+ }
+ 
++int
++player_rear_direct_set(bool direct)
++{
++  struct speaker_attr_param param;
++
++  param.rear_direct = direct;
++
++  return commands_exec_sync(cmdbase, rear_direct_set, NULL, &param);
++}
++
++int
++player_speaker_channel_mix_set(uint64_t id, int channel_mix)
++{
++  struct speaker_attr_param param;
++
++  param.spk_id = id;
++  param.channel_mix = channel_mix;
++
++  return commands_exec_sync(cmdbase, speaker_channel_mix_set, speaker_generic_bh, &param);
++}
++
+ int
+ player_speaker_offset_ms_set(uint64_t id, int offset_ms)
+ {
+@@ -3900,6 +4469,35 @@ player_raop_verification_kickoff(char **arglist)
+ 
+ /* ---------------------------- Thread: player ------------------------------ */
+ 
++#ifdef __APPLE__
++// DALI patch: reserve CPU for the playback clock, as Core Audio does for its
++// I/O threads. On a heavily loaded Mac (load 90-300 measured 2026-10-19) the
++// default-priority player thread stalled for up to 3 s, which is every
++// glitch and drift. Time-constraint scheduling gives it 2 ms of every 10 ms
++// tick ahead of ordinary work; the kernel demotes it if it ever overruns.
++static void
++player_thread_realtime(void)
++{
++  mach_timebase_info_data_t tb;
++  thread_time_constraint_policy_data_t policy;
++  uint64_t period_ns = (uint64_t)player_tick_interval.tv_nsec;
++  kern_return_t kr;
++
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++
++  if (period_ns == 0 || mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0)
++    return;
++
++  policy.period = (uint32_t)(period_ns * tb.denom / tb.numer);
++  policy.computation = (uint32_t)(2000000ULL * tb.denom / tb.numer);
++  policy.constraint = policy.period;
++  policy.preemptible = 1;
++  kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
++			 (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++  DPRINTF(E_LOG, L_PLAYER, "AI event=player_thread_realtime result=%s\n", kr == KERN_SUCCESS ? "ok" : "refused");
++}
++#endif
++
+ static void *
+ player(void *arg)
+ {
+@@ -3907,6 +4505,9 @@ player(void *arg)
+   int ret;
+ 
+   thread_setname("player");
++#ifdef __APPLE__
++  player_thread_realtime();
++#endif
+ 
+   ret = db_perthread_init();
+   if (ret < 0)
+@@ -3998,7 +4599,7 @@ player_init(void)
+ #ifdef HAVE_TIMERFD
+   CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, pb_timer_fd, EV_READ | EV_PERSIST, playback_cb, NULL));
+ #else
+-  CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, SIGALRM, EV_SIGNAL | EV_PERSIST, playback_cb, NULL));
++  CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, -1, EV_PERSIST, playback_cb, NULL));
+ #endif
+   CHECK_NULL(L_PLAYER, cmdbase = commands_base_new(evbase_player, NULL));
+ 
 diff --git a/src/player.h b/src/player.h
-index 258d8e1..bf34b6d 100644
+index 258d8e1..fa1c46e 100644
 --- a/src/player.h
 +++ b/src/player.h
-@@ -42,6 +42,10 @@ struct player_speaker_info {
+@@ -37,11 +37,17 @@ struct player_speaker_info {
+   int relvol;
+   int absvol;
+   int offset_ms;
++  int channel_mix;
++  bool rear_direct;
+ 
+   enum media_format format;
    uint32_t supported_formats;
  
    bool selected;
@@ -2123,6 +3014,19 @@ index 258d8e1..bf34b6d 100644
    bool has_password;
    bool requires_auth;
    bool needs_auth_key;
+@@ -135,6 +141,12 @@ player_speaker_format_set(uint64_t id, enum media_format format);
+ int
+ player_speaker_offset_ms_set(uint64_t id, int offset_ms);
+ 
++int
++player_speaker_channel_mix_set(uint64_t id, int channel_mix);
++
++int
++player_rear_direct_set(bool direct);
++
+ int
+ player_streaming_register(int *audio_fd, int *metadata_fd, enum media_format format, struct media_quality quality);
+ 
 diff --git a/src/ptpd.c b/src/ptpd.c
 index 0fa7736..55a16b0 100644
 --- a/src/ptpd.c
@@ -2145,3 +3049,84 @@ index 0fa7736..55a16b0 100644
    if (ret < 0)
      {
        DPRINTF(E_LOG, L_AIRPLAY, "%s\n", airptp_errmsg_get());
+diff --git a/src/worker.c b/src/worker.c
+index 0116144..d9b4553 100644
+--- a/src/worker.c
++++ b/src/worker.c
+@@ -114,8 +114,8 @@ exit_cb(struct evthr *thr, void *shared)
+ 
+ /* ---------------------------- Our worker API  --------------------------- */
+ 
+-void
+-worker_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay)
++bool
++worker_try_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay)
+ {
+   struct worker_arg *cmdarg;
+   void *argcpy;
+@@ -124,7 +124,7 @@ worker_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay)
+   if (!cmdarg)
+     {
+       DPRINTF(E_LOG, L_MAIN, "Could not allocate worker_arg\n");
+-      return;
++      return false;
+     }
+ 
+   if (arg_size > 0)
+@@ -134,7 +134,7 @@ worker_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay)
+ 	{
+ 	  DPRINTF(E_LOG, L_MAIN, "Out of memory\n");
+ 	  free(cmdarg);
+-	  return;
++	  return false;
+ 	}
+ 
+       memcpy(argcpy, cb_arg, arg_size);
+@@ -146,7 +146,21 @@ worker_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay)
+   cmdarg->cb_arg = argcpy;
+   cmdarg->delay = delay;
+ 
+-  evthr_pool_defer(worker_threadpool, execute, cmdarg);
++  if (evthr_pool_defer(worker_threadpool, execute, cmdarg) != EVTHR_RES_OK)
++    {
++      DPRINTF(E_LOG, L_MAIN, "Could not queue worker task\n");
++      free(argcpy);
++      free(cmdarg);
++      return false;
++    }
++
++  return true;
++}
++
++void
++worker_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay)
++{
++  worker_try_execute(cb, cb_arg, arg_size, delay);
+ }
+ 
+ struct event_base *
+diff --git a/src/worker.h b/src/worker.h
+index 32afea7..19f6448 100644
+--- a/src/worker.h
++++ b/src/worker.h
+@@ -3,6 +3,7 @@
+ #define __WORKER_H__
+ 
+ #include <event2/event.h>
++#include <stdbool.h>
+ 
+ /* The worker thread is made for running asyncronous tasks from a real time
+  * thread.
+@@ -21,6 +22,12 @@
+ void
+ worker_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay);
+ 
++/* Returns false if the task could not be queued; the callback will not run.
++ * Argument ownership remains with the caller, as with worker_execute().
++ */
++bool
++worker_try_execute(void (*cb)(void *), void *cb_arg, size_t arg_size, int delay);
++
+ /* Can be called within a callback to get the worker thread's event base
+  */
+ struct event_base *

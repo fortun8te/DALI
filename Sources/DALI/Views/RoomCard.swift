@@ -5,25 +5,54 @@ import SwiftUI
 
 struct RoomCard: View {
     @Environment(DALIStore.self) private var store
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    /// Where the pointer is over the card, so the glow's lines can lean toward it.
+    @State private var pointer: CGPoint?
+
+    /// Surround lives in DALI's own engine, so Apple's sender has no use for it.
+    private var showsSurround: Bool { store.back != nil && !AppleSender.shared.isSelected }
 
     var body: some View {
         VStack(spacing: 0) {
             if store.hasRoomPlan {
                 RoomCanvas()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay { SpeakerTestOverlay() }
                 NowPlayingSlot()
                     .padding(.horizontal, Space.m + 2)
                 VStack(spacing: 0) {
                     if let front = store.front { PairRow(speaker: front, title: "Front") }
                     if let back = store.back { PairRow(speaker: back, title: "Back") }
+                    if showsSurround { SurroundRow() }
                 }
-                .frame(height: PanelMetrics.rowHeight * 2, alignment: .top)
+                .frame(height: PanelMetrics.rowHeight * (showsSurround ? 3 : 2), alignment: .top)
                 .padding(.horizontal, Space.m + 2)
                 .padding(.bottom, Space.s)
             } else {
                 SpeakerList()
                     .padding(Space.m)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+        }
+        .background {
+            WindowVisibilityReader(isVisible: Binding(
+                get: { store.roomCanvasVisible },
+                set: { store.roomCanvasVisible = $0 }
+            ))
+            .frame(width: 0, height: 0)
+            // Reduce Transparency / Increase Contrast: no light effect, flat card.
+            if !reduceTransparency && contrast != .increased {
+                ZStack {
+                    RoomBloom(lit: store.phase == .streaming).equatable()
+                    LivingBloom(pointer: pointer)
+                }
+            }
+        }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let point): pointer = point
+            case .ended: pointer = nil
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
@@ -51,6 +80,102 @@ struct RoomCard: View {
     }
 }
 
+/// The blue bloom pooling along the bottom of the room card: the app icon's light,
+/// the same ramp as Z1's card. Three static layers, no state, no animation, no
+/// timers, so it costs nothing while the room is idle, and the view is Equatable
+/// so store updates never redraw it:
+///  - a tall rim band, deep at the top of the glow to periwinkle at the edge,
+///  - a wide soft swell under it, so it reads as light pooling and not a stripe,
+///  - a bright thin core on the very edge, where the glow is strongest.
+/// A faint grain over the glow stops the long dark gradient from banding.
+struct RoomBloom: View, Equatable {
+    /// The glow warms a little while the room is live. One state change, one fade:
+    /// still no timers.
+    var lit = false
+    private static let rise: CGFloat = 0.44
+    private static let rim = Gradient(stops: [
+        Gradient.Stop(color: Color.bloomDeep.opacity(0), location: 0),
+        Gradient.Stop(color: Color.bloomDeep.opacity(0.10), location: 0.30),
+        Gradient.Stop(color: Color.bloomDeep.opacity(0.26), location: 0.55),
+        Gradient.Stop(color: Color.bloomMid.opacity(0.46), location: 0.78),
+        Gradient.Stop(color: Color.bloomPeriwinkle.opacity(0.66), location: 1),
+    ])
+    private static let swell = Gradient(stops: [
+        Gradient.Stop(color: Color.bloomSwell.opacity(0.42), location: 0),
+        Gradient.Stop(color: Color.bloomSwell.opacity(0.17), location: 0.5),
+        Gradient.Stop(color: Color.bloomSwell.opacity(0), location: 1),
+    ])
+    private static let core = Gradient(stops: [
+        Gradient.Stop(color: Color.bloomHighlight.opacity(0), location: 0),
+        Gradient.Stop(color: Color.bloomHighlight.opacity(0.30), location: 0.5),
+        Gradient.Stop(color: Color.bloomHighlight.opacity(0), location: 1),
+    ])
+
+    var body: some View {
+        GeometryReader { proxy in
+            bloom(width: proxy.size.width, height: proxy.size.height * Self.rise)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .opacity(lit ? 1 : 0.88)
+                .animation(Motion.fade, value: lit)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func bloom(width: CGFloat, height: CGFloat) -> some View {
+        let band = LinearGradient(gradient: Self.rim, startPoint: .top, endPoint: .bottom)
+        // Centred on the bottom edge and finished before its frame ends, so the pool
+        // dissolves into the card instead of ending in a visible curve.
+        let pool = RadialGradient(gradient: Self.swell, center: .bottom, startRadius: 0, endRadius: width * 0.62)
+        let edge = LinearGradient(gradient: Self.core, startPoint: .leading, endPoint: .trailing)
+        return ZStack(alignment: .bottom) {
+            Rectangle().fill(band).frame(height: height)
+            Rectangle().fill(pool).frame(width: width * 1.4, height: width * 0.7)
+            // Two off-axis tints, a violet-leaning blue low left and an azure low right,
+            // so the glow has colour depth like the icon's, not one flat blue. Soft blurred
+            // discs, not gradient rectangles, so no edge can show anywhere.
+            Circle().fill(Color.bloomViolet.opacity(0.26))
+                .frame(width: width * 0.8, height: width * 0.8)
+                .blur(radius: width * 0.16)
+                .offset(x: -width * 0.36, y: width * 0.30)
+            Circle().fill(Color.bloomAzure.opacity(0.30))
+                .frame(width: width * 0.7, height: width * 0.7)
+                .blur(radius: width * 0.15)
+                .offset(x: width * 0.40, y: width * 0.30)
+            Rectangle().fill(edge).frame(height: 1.5)
+            // Grain only inside the glow, faded in from nothing so it has no top edge.
+            GrainOverlay().frame(height: height)
+                .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .init(x: 0.5, y: 0.7)))
+        }
+    }
+}
+
+/// A fixed tile of fine monochrome noise, repeated, to dither dark gradients.
+private struct GrainOverlay: View {
+    private static let tile: Image = {
+        let side = 96
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        var seed: UInt64 = 0x9E3779B97F4A7C15
+        for i in 0..<(side * side) {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let v = UInt8((seed >> 33) & 0xFF)
+            bytes[i * 4] = v; bytes[i * 4 + 1] = v; bytes[i * 4 + 2] = v
+            bytes[i * 4 + 3] = UInt8(v / 22)    // alpha up to ~5%: a whisper that only breaks up banding
+        }
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                            bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                            provider: provider, decode: nil, shouldInterpolate: false,
+                            intent: .defaultIntent)!
+        return Image(decorative: image, scale: 2)
+    }()
+
+    var body: some View {
+        Self.tile.resizable(resizingMode: .tile).allowsHitTesting(false).blendMode(.plusLighter)
+    }
+}
+
 /// One pair: status, name (click to switch it on/off), its own volume.
 struct PairRow: View {
     @Environment(DALIStore.self) private var store
@@ -58,37 +183,88 @@ struct PairRow: View {
     let title: String
 
     var body: some View {
-        HStack(spacing: Space.m) {
-            Button { store.toggle(speaker) } label: {
-                HStack(spacing: Space.s) {
-                    StatusDot(tone: store.tone(for: speaker),
-                              pulsing: speaker.enabled && speaker.health == .connecting)
-                    Text(title)
-                        .font(.body13Medium)
-                        .foregroundStyle(speaker.enabled ? Color.paper : Color.paper38)
+        VStack(spacing: 0) {
+            HStack(spacing: Space.m) {
+                Button { store.toggle(speaker) } label: {
+                    HStack(spacing: Space.s) {
+                        StatusDot(tone: store.tone(for: speaker),
+                                  pulsing: speaker.enabled && speaker.health == .connecting)
+                        Text(title)
+                            .font(.body13Medium)
+                            .foregroundStyle(speaker.enabled ? Color.paper : Color.paper38)
+                    }
+                    .frame(width: 64, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(width: 64, alignment: .leading)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .help(speaker.available ? "Turn \(speaker.name) \(speaker.enabled ? "off" : "on")"
+                                        : "\(speaker.name) is unavailable")
+                .accessibilityLabel("\(title) speakers")
+                .accessibilityValue(speaker.enabled ? "On" : "Off")
+
+                DALISlider(value: Binding(get: { speaker.relVolume },
+                                          set: { store.setRelVolume($0, for: speaker) }),
+                           live: store.isLit(speaker), enabled: speaker.enabled)
+                    .accessibilityLabel("\(title) volume")
+
+                Text("\(safeInt(speaker.relVolume))")
+                    .font(.readout)
+                    .foregroundStyle(speaker.enabled ? Color.paper62 : Color.paper38)
+                    .contentTransition(.numericText(value: speaker.relVolume))
+                    .animation(Motion.fade, value: safeInt(speaker.relVolume))
+                    .frame(width: 28, alignment: .trailing)
             }
-            .buttonStyle(.plain)
-            .help(speaker.available ? "\(speaker.name) — click to switch \(speaker.enabled ? "off" : "on")"
-                                    : "\(speaker.name) is unavailable")
-            .accessibilityLabel("\(title) speakers")
-            .accessibilityValue(speaker.enabled ? "On" : "Off")
-
-            DALISlider(value: Binding(get: { speaker.relVolume },
-                                      set: { store.setRelVolume($0, for: speaker) }),
-                       live: store.isLit(speaker), enabled: speaker.enabled)
-                .accessibilityLabel("\(title) volume")
-
-            Text("\(safeInt(speaker.relVolume))")
-                .font(.readout)
-                .foregroundStyle(speaker.enabled ? Color.paper62 : Color.paper38)
-                .contentTransition(.numericText(value: speaker.relVolume))
-                .animation(Motion.fade, value: safeInt(speaker.relVolume))
-                .frame(width: 28, alignment: .trailing)
+            .frame(height: PanelMetrics.rowHeight)
         }
-        .frame(height: PanelMetrics.rowHeight)
+    }
+}
+
+/// "Balance +0%", with small minus/plus steps and a Reset that only appears when
+/// the trim is not zero. Reset touches nothing but the trim.
+struct BalanceTrimControl: View {
+    @Environment(DALIStore.self) private var store
+    let speaker: RoomSpeaker
+    static let step = 2.0
+
+    static func label(_ trim: Double) -> String {
+        let value = Int(trim.rounded())
+        return "Loudness match \(value > 0 ? "+" : "")\(value)%"
+    }
+
+    var body: some View {
+        let low = speaker.balanceTrim <= RoomVolumePolicy.trimRange.lowerBound
+        let high = speaker.balanceTrim >= RoomVolumePolicy.trimRange.upperBound
+        HStack(spacing: Space.s) {
+            Text(Self.label(speaker.balanceTrim))
+                .font(.caption).foregroundStyle(Color.paper62)
+                .help("Adjust \(speaker.name) to match the other speaker")
+            Spacer(minLength: 0)
+            if speaker.balanceTrim != 0 {
+                Button("Reset") { store.setBalanceTrim(0, for: speaker) }
+                    .buttonStyle(.plain).font(.captionMedium)
+                    .foregroundStyle(Color.paper)
+                    .padding(.horizontal, 8).frame(height: 18)
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .accessibilityLabel("Reset \(speaker.name) balance")
+            }
+            HStack(spacing: 0) {
+                Button("\u{2212}") { store.setBalanceTrim(speaker.balanceTrim - Self.step, for: speaker) }
+                    .buttonStyle(.plain).font(.captionMedium)
+                    .foregroundStyle(low ? Color.paper38 : Color.paper)
+                    .disabled(low)
+                    .accessibilityLabel("Lower \(speaker.name) balance")
+                    .frame(width: 24, height: 18).contentShape(Rectangle())
+                Rectangle().fill(Color.white.opacity(0.12)).frame(width: 0.5, height: 10)
+                Button("+") { store.setBalanceTrim(speaker.balanceTrim + Self.step, for: speaker) }
+                    .buttonStyle(.plain).font(.captionMedium)
+                    .foregroundStyle(high ? Color.paper38 : Color.paper)
+                    .disabled(high)
+                    .accessibilityLabel("Raise \(speaker.name) balance")
+                    .frame(width: 24, height: 18).contentShape(Rectangle())
+            }
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+        }
+        .frame(height: 20)
     }
 }
 
@@ -258,7 +434,7 @@ struct SpeakerControlRow: View {
         switch speaker.health {
         case .off: return "Selected"
         case .connecting: return "Connecting"
-        case .live: return "Playing"
+        case .live: return store.effectiveVolume(speaker) == 0 || store.captureMasterGain == 0 ? "Muted" : "Connected"
         case .trouble: return "Needs attention"
         }
     }
@@ -287,8 +463,8 @@ struct SpeakerControlRow: View {
                 SliderRow(value: Binding(get: { speaker.relVolume },
                                          set: { store.setRelVolume($0, for: speaker) }),
                           live: store.isLit(speaker), enabled: speaker.available,
-                          readout: "\(safeInt(speaker.relVolume))", labelWidth: 36) {
-                    Text("Vol").font(.caption).foregroundStyle(Color.paper38)
+                          readout: "\(safeInt(speaker.relVolume))", labelWidth: 48) {
+                    Text("Volume").font(.caption).foregroundStyle(Color.paper38)
                 }
                 .accessibilityLabel("\(speaker.name) volume")
             }
@@ -333,5 +509,63 @@ struct ErrorCard: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .glassCard()
+    }
+}
+
+
+/// Surround, under the two volume sliders. On: the back pair plays its own mix of
+/// the song, and the Front and Back sliders still set each pair's level. Off: both
+/// pairs play the same stream. It switches instantly.
+struct SurroundRow: View {
+    @Environment(DALIStore.self) private var store
+
+    var body: some View {
+        @Bindable var store = store
+        HStack(spacing: Space.m) {
+            Text("Surround")
+                .font(.body13Medium)
+                .foregroundStyle(store.surround ? Color.paper : Color.paper62)
+            Spacer(minLength: 0)
+            GlassSwitch(title: "Surround", isOn: $store.surround)
+        }
+        .padding(.leading, 6 + Space.s) // Match the status dot and gap in PairRow.
+        .frame(height: PanelMetrics.rowHeight)
+        .animation(Motion.fade, value: store.surround)
+        .help("Give the back speakers their own mix.")
+    }
+}
+
+/// While a speaker test runs: the name of the corner playing sits by the listener, and
+/// in the circle test a point of light goes round the room with the sound.
+struct SpeakerTestOverlay: View {
+    @Environment(DALIStore.self) private var store
+
+    var body: some View {
+        GeometryReader { geo in
+            if let started = store.circleStartedAt {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                    let elapsed = timeline.date.timeIntervalSince(started)
+                    if elapsed >= 0 {
+                        let angle = 2 * Double.pi * elapsed / SpeakerTestSignal.circleSeconds
+                        let me = RoomLayout.listener.scaled(to: geo.size)
+                        Circle()
+                            .fill(Color.bloomHighlight)
+                            .frame(width: 7, height: 7)
+                            .shadow(color: Color.bloomPeriwinkle, radius: 9)
+                            .position(x: me.x + sin(angle) * geo.size.width * 0.33,
+                                      y: me.y - cos(angle) * geo.size.height * 0.30)
+                    }
+                }
+            } else if store.isSpeakerTesting {
+                Text(store.speakerTestCorner?.title ?? "Listen")
+                    .font(.body13Medium)
+                    .foregroundStyle(store.speakerTestCorner == nil ? Color.paper38 : Color.paper)
+                    .contentTransition(.opacity)
+                    .position(x: RoomLayout.listener.x * geo.size.width,
+                              y: RoomLayout.listener.y * geo.size.height + 34)
+            }
+        }
+        .animation(Motion.fade, value: store.speakerTestCorner)
+        .allowsHitTesting(false)
     }
 }

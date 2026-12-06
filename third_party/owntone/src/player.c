@@ -58,6 +58,12 @@
 #include <stdint.h>
 #include <errno.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread/qos.h>
+#endif
 #include <pthread.h>
 
 #ifdef HAVE_TIMERFD
@@ -115,6 +121,17 @@
 // (value is in milliseconds)
 #define PLAYER_WRITE_BEHIND_MAX 1500
 
+// DALI patch: a scheduler stall shorter than this is repaid by the paced
+// catch-up (three reads per callback) instead of being discarded. Discarding it
+// left pts and the input buffer that far behind real time for hours, because
+// only the 100 ppm slew remained to correct it (measured 1.2-2.5 s lags on
+// 2026-10-18). Longer gaps (sleep, debugger) are still dropped.
+#define PLAYER_STALL_REPAY_MAX_MS 5000
+
+// DALI patch: a pts lag above this, with no timer debt outstanding, is handed
+// to the catch-up loop as debt. Smaller lags keep the gentle 100 ppm slew.
+#define PLAYER_PTS_BEHIND_REPAY_MS 250
+
 // If a speaker fails during playback we try to bring it back by reconnecting
 // after this number of seconds. When this feature was added, we had an issue
 // with Homepods and ATV4's dropping connections, so it is also a workaround.
@@ -155,6 +172,8 @@ struct speaker_attr_param
   struct media_quality quality;
   enum media_format format;
   int offset_ms;
+  int channel_mix;
+  bool rear_direct;
 
   int audio_fd;
   int metadata_fd;
@@ -349,6 +368,22 @@ static uint64_t pb_tick_window_max_raw;
 static uint64_t pb_tick_window_bursts;
 static uint64_t pb_tick_window_frames_smoothed;
 static uint64_t pb_tick_window_debt_peak_ns;
+// DALI patch: live pipe audio that queued while the player was not reading.
+// The input keeps reading the pipe while speakers start (or while an underrun
+// refills the whole 2.18 s input buffer before playback resumes). When the
+// timer starts, that audio is seconds old, and since the player then reads
+// exactly in real time it would stay that late for the rest of the session:
+// measured 28 Nov 2026, the room played 2.4 s after the Mac while DALI told
+// the browser 1.0 s. Pipe input older than PB_LIVE_KEEP_MS is dropped when the
+// timer starts and for PB_LIVE_TRIM_WINDOW_MS after (the OS pipe can still hold
+// up to ~0.37 s that the input moves over a little later). Only pipes.
+#define PB_LIVE_KEEP_MS 60
+#define PB_LIVE_TRIM_SLACK_MS 40
+#define PB_LIVE_TRIM_WINDOW_MS 2000
+static struct timespec pb_live_trim_until;
+static uint64_t pb_live_trim_total_ms;
+static uint64_t pb_input_buffered_ms(void);
+static void pb_live_trim(const char *why);
 // Timer resolution
 static struct timespec player_timer_res;
 
@@ -982,10 +1017,33 @@ session_update_read_ts(struct timespec *ts)
   if (clock_gettime(CLOCK_MONOTONIC, &now_ts) < 0)
     goto out;
 
+  // Not anchored yet: the first read sets pts from start_ts.
+  if (pb_session.pts.tv_sec == 0 && pb_session.pts.tv_nsec == 0)
+    goto out;
+
   if (timespec_cmp(pb_session.pts, now_ts) <= 0)
     {
       diff = timespec_sub(now_ts, pb_session.pts);
       diff_ms = (int64_t)diff.tv_sec * 1000 + diff.tv_nsec / 1000000;
+      // A large lag after the timer debt is paid means audio is still queued
+      // that the room should already be playing. Hand it to the paced
+      // catch-up, which advances pts only as real audio is read. Beyond the
+      // repay window the queued audio cannot exist any more: re-anchor.
+      if (diff_ms > PLAYER_PTS_BEHIND_REPAY_MS && pb_tick_debt_ns <= 20000000ULL)
+	{
+	  if (diff_ms > PLAYER_STALL_REPAY_MAX_MS)
+	    {
+	      DPRINTF(E_LOG, L_PLAYER, "AI event=pts_reanchor_behind lag_ms=%" PRIi64 "\n", diff_ms);
+	      pb_session.pts = now_ts;
+	    }
+	  else
+	    {
+	      DPRINTF(E_LOG, L_PLAYER, "AI event=pts_repay_behind lag_ms=%" PRIi64 "\n", diff_ms);
+	      pb_tick_debt_ns += (uint64_t)diff_ms * 1000000ULL;
+	    }
+	  pb_session.last_pts_slew_ts = now_ts;
+	  goto out;
+	}
       if (pb_session.last_pts_slew_ts.tv_sec != 0)
 	{
 	  elapsed = timespec_sub(now_ts, pb_session.last_pts_slew_ts);
@@ -1390,7 +1448,18 @@ playback_cb(int fd, short what, void *arg)
   if (ret <= 0)
     DPRINTF(E_LOG, L_PLAYER, "Error reading timer\n");
   else if (overrun > 0)
-    overrun--;
+    {
+      // Previously deferred Linux ticks must be repaid too, rather than
+      // accumulating forever while only the new timerfd expiration is read.
+      if (player_tick_interval.tv_nsec > 0)
+        {
+          overrun += pb_tick_debt_ns / (uint64_t)player_tick_interval.tv_nsec;
+          pb_tick_debt_ns %= (uint64_t)player_tick_interval.tv_nsec;
+        }
+      overrun--;
+    }
+  else
+    skip_tick = true;
 #else
   // DALI patch — THE FIX FOR THE BUFFER RATCHET. Read before touching.
   //
@@ -1427,10 +1496,10 @@ playback_cb(int fd, short what, void *arg)
             struct timespec el = timespec_sub(tick_now, pb_tick_last);
             uint64_t el_ns = (uint64_t)el.tv_sec * 1000000000ULL + (uint64_t)el.tv_nsec;
 
-            // A pause/resume or a debugger stop can hand us a huge gap; that is
-            // not audio we owe anyone, so discard it rather than reading a
-            // burst. One second of catch-up is already far more than any real
-            // scheduling hiccup.
+            // A sleep or a debugger stop can hand us a huge gap; that is not
+            // audio we owe anyone, so a gap of PLAYER_STALL_REPAY_MAX_MS or
+            // more is discarded rather than read. (Pause/resume and restarts
+            // clear pb_tick_last, so they never reach this accounting.)
             //
             // Wall time is authoritative for the TOTAL number of reads. libevent
             // may deliver accumulated SIGALRM callbacks back-to-back; consuming
@@ -1438,10 +1507,18 @@ playback_cb(int fd, short what, void *arg)
             // wall-clock catch-up reads double-counted those ticks and drained a
             // real-time pipe by 8–10%. Send at most three reads now and preserve
             // the remainder as debt for later callbacks.
-            if (el_ns < 1000000000ULL)
+            //
+            // A stall of up to PLAYER_STALL_REPAY_MAX_MS is still audio the
+            // room is owed: the producer kept writing in real time, so the
+            // input holds it. Repay it at the same paced rate rather than
+            // dropping the debt, which used to leave pts permanently behind.
+            if (el_ns < (uint64_t)PLAYER_STALL_REPAY_MAX_MS * 1000000ULL)
               {
                 uint64_t reads_due;
                 uint64_t reads_now;
+
+                if (el_ns >= 1000000000ULL)
+                  DPRINTF(E_LOG, L_PLAYER, "AI event=timer_stall gap_ms=%" PRIu64 " repaying\n", el_ns / 1000000ULL);
 
                 pb_tick_debt_ns += el_ns;
                 reads_due = pb_tick_debt_ns / tick_ns;
@@ -1501,11 +1578,12 @@ playback_cb(int fd, short what, void *arg)
         {
           DPRINTF(E_LOG, L_PLAYER,
             "AI event=timer_health burst_events=%" PRIu64 " max_raw_ticks=%" PRIu64
-            " frames_deferred=%" PRIu64 " debt_ms=%" PRIu64 " debt_peak_ms=%" PRIu64 " clock=%s\n",
+            " frames_deferred=%" PRIu64 " debt_ms=%" PRIu64 " debt_peak_ms=%" PRIu64 " clock=%s input_ms=%" PRIu64 "\n",
             pb_tick_window_bursts, pb_tick_window_max_raw,
             pb_tick_window_frames_smoothed, pb_tick_debt_ns / 1000000ULL,
             pb_tick_window_debt_peak_ns / 1000000ULL,
-            pb_session.pts.tv_sec == 0 ? "unanchored" : "anchored");
+            pb_session.pts.tv_sec == 0 ? "unanchored" : "anchored",
+            pb_input_buffered_ms());
           pb_tick_health_last = health_now;
           pb_tick_window_max_raw = 0;
           pb_tick_window_bursts = 0;
@@ -1552,6 +1630,9 @@ playback_cb(int fd, short what, void *arg)
   session_dump(true);
 #endif
 
+  // DALI patch: see PB_LIVE_KEEP_MS.
+  pb_live_trim("settle");
+
   // The pessimistic approach: Assume you won't get anything, then anything that
   // comes your way is a positive surprise.
   pb_session.read_deficit += (1 + overrun) * pb_session.bufsize;
@@ -1570,6 +1651,11 @@ playback_cb(int fd, short what, void *arg)
 	}
       if (nbytes == 0)
 	{
+	  // DALI patch: catch-up found the input empty, so the audio it was
+	  // repaying is not there. Stop pressing for it; a real remaining lag is
+	  // re-measured from pts at the next pipe marker.
+	  if (overrun > 0)
+	    pb_tick_debt_ns = 0;
 	  break;
 	}
 
@@ -1840,19 +1926,27 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
 static void
 device_volume_cb(struct output_device *device, enum output_device_state status)
 {
+  // A media-preserving control failure must still fail the volume command.
+  // Keep an earlier failure when a command targets more than one output.
+  int retval = commands_exec_returnvalue(cmdbase) < 0 ? -1 : 0;
+
   if (!device)
     {
       DPRINTF(E_LOG, L_PLAYER, "Output device disappeared before command completion!\n");
+      retval = -1;
       goto out;
     }
   else if (status == OUTPUT_STATE_FAILED)
     {
       DPRINTF(E_LOG, L_PLAYER, "The %s device '%s' failed during execution of volume command\n", device->type_name, device->name);
+      retval = -1;
       goto out;
     }
 
   DPRINTF(E_DBG, L_PLAYER, "Callback from %s device %s to device_volume_cb (status %d)\n", device->type_name, device->name, status);
 
+  if (device->volume_control_failed)
+    retval = -1;
   outputs_device_cb_set(device, device_streaming_cb);
 
  out:
@@ -1861,7 +1955,7 @@ device_volume_cb(struct output_device *device, enum output_device_state status)
   if (outputs_sessions_count() == 0)
     pb_suspend();
 
-  commands_exec_end(cmdbase, 0);
+  commands_exec_end(cmdbase, retval);
 }
 
 static void
@@ -1980,6 +2074,74 @@ player_pmap(void *p)
 
 /* ------------------------- Internal playback routines --------------------- */
 
+static bool
+pb_source_is_pipe(void)
+{
+  return pb_session.reading_now && pb_session.reading_now->data_kind == DATA_KIND_PIPE;
+}
+
+// The quality is only known once the player has read the input's first
+// quality marker, so a fresh start trims from its second tick on.
+static bool
+pb_source_is_live_pipe(void)
+{
+  return pb_source_is_pipe()
+    && pb_session.quality.sample_rate > 0 && pb_session.quality.channels > 0
+    && pb_session.quality.bits_per_sample > 0;
+}
+
+static uint64_t
+pb_input_buffered_ms(void)
+{
+  size_t per_sec;
+
+  if (!pb_source_is_live_pipe())
+    return 0;
+  per_sec = STOB((size_t)pb_session.quality.sample_rate, pb_session.quality.bits_per_sample, pb_session.quality.channels);
+  return per_sec ? (uint64_t)input_buffered_bytes() * 1000 / per_sec : 0;
+}
+
+// See PB_LIVE_KEEP_MS. Called on the player thread only.
+static void
+pb_live_trim(const char *why)
+{
+  struct timespec now;
+  size_t per_sec;
+  size_t frame;
+  size_t keep;
+  size_t dropped;
+  uint64_t dropped_ms;
+
+  if (pb_live_trim_until.tv_sec == 0 || !pb_source_is_pipe())
+    return;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0 || timespec_cmp(now, pb_live_trim_until) > 0)
+    {
+      if (pb_live_trim_total_ms > 0)
+	DPRINTF(E_LOG, L_PLAYER, "AI event=live_trim_done dropped_ms=%" PRIu64 " input_ms=%" PRIu64 "\n",
+	  pb_live_trim_total_ms, pb_input_buffered_ms());
+      pb_live_trim_until.tv_sec = 0;
+      pb_live_trim_until.tv_nsec = 0;
+      pb_live_trim_total_ms = 0;
+      return;
+    }
+  if (!pb_source_is_live_pipe())
+    return;
+
+  per_sec = STOB((size_t)pb_session.quality.sample_rate, pb_session.quality.bits_per_sample, pb_session.quality.channels);
+  frame = STOB(1, pb_session.quality.bits_per_sample, pb_session.quality.channels);
+  keep = per_sec * PB_LIVE_KEEP_MS / 1000;
+  if (input_buffered_bytes() <= keep + per_sec * PB_LIVE_TRIM_SLACK_MS / 1000)
+    return;
+
+  dropped = input_drop_oldest(keep, frame);
+  if (dropped == 0)
+    return;
+  dropped_ms = (uint64_t)dropped * 1000 / per_sec;
+  pb_live_trim_total_ms += dropped_ms;
+  DPRINTF(E_LOG, L_PLAYER, "AI event=live_trim why=%s dropped_ms=%" PRIu64 " input_ms=%" PRIu64 "\n",
+    why, dropped_ms, pb_input_buffered_ms());
+}
+
 static int
 pb_timer_start(void)
 {
@@ -1990,7 +2152,37 @@ pb_timer_start(void)
   // playback loop has been kicked off, we deactivate them
   outputs_stop_delayed_cancel();
 
+  // DALI patch: time while the timer was stopped (stop, pause, a quick
+  // Stop then Play) is not a scheduler stall. Without this reset a 3 s
+  // Stop/Play was "repaid" as a catch-up burst on 2026-10-19 15:33, which
+  // pushed the RTP timeline ahead of pts and left the Sonos silent.
+  pb_tick_last.tv_sec = 0;
+  pb_tick_last.tv_nsec = 0;
+  pb_tick_debt_ns = 0;
+
+  // DALI patch: see PB_LIVE_KEEP_MS.
+  if (pb_source_is_pipe() && clock_gettime(CLOCK_MONOTONIC, &pb_live_trim_until) == 0)
+    {
+      struct timespec window = { PB_LIVE_TRIM_WINDOW_MS / 1000, (PB_LIVE_TRIM_WINDOW_MS % 1000) * 1000000L };
+      pb_live_trim_until = timespec_add(pb_live_trim_until, window);
+      pb_live_trim_total_ms = 0;
+      // No trim here: after an underrun suspend this runs while the input
+      // thread holds the input buffer lock and waits for us (buffer_full_cb ->
+      // player_playback_start), so touching the buffer deadlocks both threads
+      // and the engine stops answering. The first tick trims instead.
+    }
+
+#ifdef HAVE_TIMERFD
   ret = event_add(pb_timer_ev, NULL);
+#else
+  // DALI patch: on macOS the tick is a persistent libevent timeout on the
+  // (real-time) player thread. The old SIGALRM/setitimer tick was delivered to
+  // whichever thread the kernel picked, so a busy Mac delayed every tick.
+  {
+    struct timeval tv = { 0, (suseconds_t)(player_tick_interval.tv_nsec / 1000) };
+    ret = event_add(pb_timer_ev, &tv);
+  }
+#endif
   if (ret < 0)
     {
       DPRINTF(E_LOG, L_PLAYER, "Could not add playback timer\n");
@@ -2004,7 +2196,8 @@ pb_timer_start(void)
 #ifdef HAVE_TIMERFD
   ret = timerfd_settime(pb_timer_fd, 0, &tick, NULL);
 #else
-  ret = timer_settime(pb_timer, 0, &tick, NULL);
+  (void)tick;
+  ret = 0;
 #endif
   if (ret < 0)
     {
@@ -2029,7 +2222,7 @@ pb_timer_stop(void)
 #ifdef HAVE_TIMERFD
   ret = timerfd_settime(pb_timer_fd, 0, &tick, NULL);
 #else
-  ret = timer_settime(pb_timer, 0, &tick, NULL);
+  ret = 0; // libevent timeout, removed by event_del() above
 #endif
   if (ret < 0)
     {
@@ -2855,6 +3048,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
   spk->relvol = device->relvol;
   spk->absvol = device->volume;
   spk->offset_ms = device->offset_ms;
+  spk->channel_mix = device->channel_mix;
+  spk->rear_direct = outputs_rear_direct;
 
   spk->supported_formats = device->supported_formats;
   // Devices supporting more than one format should at least have default_format set
@@ -3223,6 +3418,50 @@ speaker_format_set(void *arg, int *retval)
 
  error:
   DPRINTF(E_LOG, L_PLAYER, "Error setting format '%s', device unknown or format unsupported\n", media_format_to_string(param->format));
+  *retval = -1;
+  return COMMAND_END;
+}
+
+// Runs on the player thread, the same thread that mixes the rear streams.
+static enum command_state
+rear_direct_set(void *arg, int *retval)
+{
+  struct speaker_attr_param *param = arg;
+
+  outputs_rear_direct = param->rear_direct;
+  *retval = 0;
+  return COMMAND_END;
+}
+
+static enum command_state
+speaker_channel_mix_set(void *arg, int *retval)
+{
+  struct speaker_attr_param *param = arg;
+  struct output_device *device;
+
+  if (param->channel_mix < 0 || param->channel_mix > 2)
+    goto error;
+
+  device = outputs_device_get(param->spk_id);
+  if (!device)
+    goto error;
+
+  // Read when the speaker's AirPlay session is set up, so a running session
+  // keeps its mix until it is restarted (same rule as offset_ms).
+  device->channel_mix = param->channel_mix;
+
+  if (player_state == PLAY_PAUSED)
+    *retval = outputs_device_stop(device, device_shutdown_cb);
+  else
+    *retval = 0;
+
+  if (*retval > 0)
+    return COMMAND_PENDING; // async
+
+  return COMMAND_END;
+
+ error:
+  DPRINTF(E_LOG, L_PLAYER, "Error setting channel_mix %d\n", param->channel_mix);
   *retval = -1;
   return COMMAND_END;
 }
@@ -3971,6 +4210,27 @@ player_speaker_format_set(uint64_t id, enum media_format format)
 }
 
 int
+player_rear_direct_set(bool direct)
+{
+  struct speaker_attr_param param;
+
+  param.rear_direct = direct;
+
+  return commands_exec_sync(cmdbase, rear_direct_set, NULL, &param);
+}
+
+int
+player_speaker_channel_mix_set(uint64_t id, int channel_mix)
+{
+  struct speaker_attr_param param;
+
+  param.spk_id = id;
+  param.channel_mix = channel_mix;
+
+  return commands_exec_sync(cmdbase, speaker_channel_mix_set, speaker_generic_bh, &param);
+}
+
+int
 player_speaker_offset_ms_set(uint64_t id, int offset_ms)
 {
   struct speaker_attr_param param;
@@ -4209,6 +4469,35 @@ player_raop_verification_kickoff(char **arglist)
 
 /* ---------------------------- Thread: player ------------------------------ */
 
+#ifdef __APPLE__
+// DALI patch: reserve CPU for the playback clock, as Core Audio does for its
+// I/O threads. On a heavily loaded Mac (load 90-300 measured 2026-10-19) the
+// default-priority player thread stalled for up to 3 s, which is every
+// glitch and drift. Time-constraint scheduling gives it 2 ms of every 10 ms
+// tick ahead of ordinary work; the kernel demotes it if it ever overruns.
+static void
+player_thread_realtime(void)
+{
+  mach_timebase_info_data_t tb;
+  thread_time_constraint_policy_data_t policy;
+  uint64_t period_ns = (uint64_t)player_tick_interval.tv_nsec;
+  kern_return_t kr;
+
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+  if (period_ns == 0 || mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0)
+    return;
+
+  policy.period = (uint32_t)(period_ns * tb.denom / tb.numer);
+  policy.computation = (uint32_t)(2000000ULL * tb.denom / tb.numer);
+  policy.constraint = policy.period;
+  policy.preemptible = 1;
+  kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+			 (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  DPRINTF(E_LOG, L_PLAYER, "AI event=player_thread_realtime result=%s\n", kr == KERN_SUCCESS ? "ok" : "refused");
+}
+#endif
+
 static void *
 player(void *arg)
 {
@@ -4216,6 +4505,9 @@ player(void *arg)
   int ret;
 
   thread_setname("player");
+#ifdef __APPLE__
+  player_thread_realtime();
+#endif
 
   ret = db_perthread_init();
   if (ret < 0)
@@ -4307,7 +4599,7 @@ player_init(void)
 #ifdef HAVE_TIMERFD
   CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, pb_timer_fd, EV_READ | EV_PERSIST, playback_cb, NULL));
 #else
-  CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, SIGALRM, EV_SIGNAL | EV_PERSIST, playback_cb, NULL));
+  CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, -1, EV_PERSIST, playback_cb, NULL));
 #endif
   CHECK_NULL(L_PLAYER, cmdbase = commands_base_new(evbase_player, NULL));
 

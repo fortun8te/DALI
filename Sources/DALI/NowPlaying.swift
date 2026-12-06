@@ -53,6 +53,7 @@ final class NowPlayingMonitor {
     /// Spotify / Music, whichever is playing.
     private(set) var apps: [NowItem] = []
 
+    var defersBackgroundWork = false
     private var pollTask: Task<Void, Never>?
     private var expiryTask: Task<Void, Never>?
 
@@ -69,7 +70,7 @@ final class NowPlayingMonitor {
     func artwork(_ url: URL?) -> NSImage? {
         guard let url else { return nil }
         if let img = art[url] { return img }
-        guard !artInFlight.contains(url), !artFailed.contains(url) else { return nil }
+        guard !defersBackgroundWork, !artInFlight.contains(url), !artFailed.contains(url) else { return nil }
         artInFlight.insert(url)
         Task { [weak self] in
             let img: NSImage?
@@ -193,15 +194,20 @@ final class NowPlayingMonitor {
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else { return }
+                    if self.defersBackgroundWork {
+                        try? await Task.sleep(for: .seconds(1))
+                        continue
+                    }
                     let found = await Self.askApps()
                     // @Observable notifies on every set, equal or not; only
                     // publish a change. And a poll that was already in flight
                     // when the room stopped must not repopulate the panel.
                     if !Task.isCancelled, found != self.apps { self.apps = found }
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)   // each look starts osascript
                 }
             }
         } else {
+            if defersBackgroundWork { defersBackgroundWork = false }
             pollTask?.cancel(); pollTask = nil
             if !apps.isEmpty { apps = [] }
             Self.clearCoverFiles()

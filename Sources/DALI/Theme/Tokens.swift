@@ -13,8 +13,9 @@ extension Color {
                   blue: Double(hex & 0xFF) / 255)
     }
 
-    /// The window ground. Opaque, near-black.
-    static let ink     = Color(hex: 0x0B0C0E)
+    /// The window ground. Opaque, deep black: screenshots must read black too,
+    /// not the lifted grey a 0x0B0C0E ground gave (see the promo fix, 6613e03).
+    static let ink     = Color(hex: 0x030304)
     /// Cards and controls sit one step up.
     static let surface = Color(hex: 0x141518)
     /// Pressed / selected surfaces.
@@ -24,6 +25,18 @@ extension Color {
     static let accentBlue = Color(hex: 0x4C8DFF)
     /// The one warning colour.
     static let amber   = Color(hex: 0xF5A524)
+
+    /// The icon's bloom, for the room card (same ramp as Z1's card): deep to periwinkle.
+    static let bloomDeep      = Color(hex: 0x1E3A8A)
+    static let bloomMid       = Color(hex: 0x4A70D0)
+    static let bloomPeriwinkle = Color(hex: 0x7FA6FF)
+    static let bloomSwell     = Color(hex: 0x3F6FE8)
+    /// The brightest note of the bloom, on its very edge.
+    static let bloomHighlight = Color(hex: 0xA9C3FF)
+    /// Two off-axis tints that give the bloom depth: a violet-leaning blue on one
+    /// side and an azure on the other, so it reads as light and not a flat wash.
+    static let bloomViolet    = Color(hex: 0x5B4BE0)
+    static let bloomAzure     = Color(hex: 0x4FA3FF)
 
     static let paper   = Color(hex: 0xF4F5F7)
     static let paper62 = paper.opacity(0.62)
@@ -39,7 +52,7 @@ extension Color {
 }
 
 extension NSColor {
-    static let daliInk = NSColor(srgbRed: 0x0B / 255, green: 0x0C / 255, blue: 0x0E / 255, alpha: 1)
+    static let daliInk = NSColor(srgbRed: 0x03 / 255, green: 0x03 / 255, blue: 0x04 / 255, alpha: 1)
 }
 
 // MARK: - Geometry

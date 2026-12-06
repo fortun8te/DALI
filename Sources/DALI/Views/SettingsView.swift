@@ -15,7 +15,7 @@ struct SettingsView: View {
     }
 
     enum Section: String, CaseIterable {
-        case general = "General", room = "Room", engine = "Engine"
+        case general = "General", room = "Room", engine = "Sound"
         var icon: String {
             switch self {
             case .general: return "gearshape"
@@ -147,7 +147,7 @@ struct RoomSettings: View {
     var body: some View {
         @Bindable var store = store
         VStack(alignment: .leading, spacing: Space.xl) {
-            SettingsGroup(title: "Speakers") {
+            SettingsGroup(title: "Speakers", footer: "Front and Back set the room picture.") {
                 if store.speakers.isEmpty {
                     Text("No speakers found yet. Check their power and Wi-Fi.")
                         .font(.body13).foregroundStyle(Color.paper62)
@@ -167,6 +167,23 @@ struct RoomSettings: View {
             SettingsGroup(title: "Room plan") {
                 SettingLine(title: "Front") { placementPicker(.front, excluding: store.backName) }
                 SettingLine(title: "Back") { placementPicker(.back, excluding: store.frontName) }
+                SettingLine(title: "Test each corner", detail: store.speakerTestCorner?.title) {
+                    Button(store.isSpeakerTesting ? "Stop" : "Play") {
+                        store.toggleSpeakerTest()
+                    }
+                    .buttonStyle(SecondaryButtonStyle(accent: true))
+                    .disabled(!store.canTestSpeakers && !store.isSpeakerTesting)
+                    .help(store.canTestSpeakers
+                          ? "Play a sound from each corner in turn."
+                          : "Press Play in the DALI window first.")
+                }
+                SettingLine(title: "Send a sound around the room") {
+                    Button(store.circleStartedAt != nil ? "Stop" : "Play") {
+                        store.toggleCircleTest()
+                    }
+                    .buttonStyle(SecondaryButtonStyle(accent: true))
+                    .disabled(!store.canTestSpeakers && !store.isSpeakerTesting)
+                }
             }
 
             VStack(alignment: .leading, spacing: Space.s) {
@@ -188,13 +205,40 @@ struct RoomSettings: View {
                         SliderRow(value: $store.volumeLimit, readout: "\(safeInt(store.volumeLimit))%", labelWidth: 96) {
                             Text("Volume limit").font(.body13).foregroundStyle(Color.paper)
                         }
+                        Text("100% leaves speaker loudness unchanged.")
+                            .font(.caption).foregroundStyle(Color.paper62)
                         ForEach(store.speakers.filter { $0.kind != .extra || $0.enabled }) { sp in
-                            SliderRow(value: Binding(get: { (sp.gain - 0.25) / 3.75 * 100 },
-                                                     set: { store.setGain(0.25 + $0 / 100 * 3.75, for: sp) }),
-                                      readout: String(format: "%.1f×", sp.gain), labelWidth: 96) {
-                                Text(sp.name).font(.body13).foregroundStyle(Color.paper)
-                                    .lineLimit(1).help("\(sp.name) loudness")
+                            if sp.levelCurve != nil {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: Space.s) {
+                                        Text(sp.name).font(.body13).foregroundStyle(Color.paper).lineLimit(1)
+                                        Spacer(minLength: 0)
+                                        Text("\(safeInt((store.effectiveGain(sp) * 100).rounded()))% now")
+                                            .font(.readout).foregroundStyle(Color.paper62)
+                                    }
+                                    BalanceTrimControl(speaker: sp)
+                                    Text("Use − and + to match the other speaker.")
+                                        .font(.caption).foregroundStyle(Color.paper62)
+                                }
+                            } else {
+                                HStack(spacing: Space.s) {
+                                    SliderRow(value: Binding(get: { (sp.gain - 0.25) / 3.75 * 100 },
+                                                             set: { store.setGain(0.25 + $0 / 100 * 3.75, for: sp) }),
+                                              readout: "\(safeInt((sp.gain * 100).rounded()))%", labelWidth: 96) {
+                                        Text(sp.name).font(.body13).foregroundStyle(Color.paper)
+                                            .lineLimit(1).help("\(sp.name) loudness adjustment")
+                                    }
+                                    .accessibilityLabel("\(sp.name) loudness")
+                                    if sp.gain != 1 {
+                                        Button("Reset") { store.setGain(1, for: sp) }
+                                            .buttonStyle(SecondaryButtonStyle())
+                                            .accessibilityLabel("Reset \(sp.name) loudness")
+                                    }
+                                }
                             }
+                        }
+                        ForEach(store.speakers.filter { $0.kind != .extra || $0.enabled }) { sp in
+                            SpeakerCurveEditor(speaker: sp)
                         }
                     }
                 }
@@ -215,7 +259,6 @@ struct RoomSettings: View {
         }
         .labelsHidden()
         .frame(width: 180)
-        .disabled(store.phase.isOn)
     }
 
     /// Discovered names plus the saved ones, so a picker never shows blank
@@ -234,13 +277,128 @@ struct RoomSettings: View {
     }
 }
 
-/// Lip sync, settled by ear. The measured delay rests on an assumption about
-/// how much output latency the receivers compensate themselves; this is the
-/// correction, dragged while a face is talking. Zero is the measurement.
+/// One group row per speaker: a disclosure line that opens a 16-step curve.
+/// Step picks the Mac volume point; − and + move that point's speaker level.
+private struct SpeakerCurveEditor: View {
+    @Environment(DALIStore.self) private var store
+    let speaker: RoomSpeaker
+    @State private var expanded = false
+    @State private var step = 1
+    @State private var rejected = false
+
+    private static let range: ClosedRange<Double> = 25...400
+    private static let stepSize = 5.0
+
+    private var values: [Double] { store.masterCurveValues(for: speaker) }
+    private var current: Double { values[step - 1] }
+    private var limited: Bool {
+        speaker.relVolume * (Double(step) / 16) * (store.volumeLimit / 100) * (current / 100) >= store.volumeLimit
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            Button {
+                withAnimation(Motion.spring) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Text("\(speaker.name) · Mac volume")
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .accessibilityHint(expanded ? "Hides the curve" : "Shows the curve")
+
+            if expanded {
+                SettingLine(title: "Mac volume") {
+                    HStack(spacing: Space.s) {
+                        Text("Step \(step) of 16")
+                            .font(.readout).foregroundStyle(Color.paper62)
+                        Stepper("Mac volume step", value: $step, in: 1...16)
+                            .labelsHidden()
+                            .accessibilityValue("Step \(step) of 16")
+                    }
+                }
+
+                SettingLine(title: "Speaker level") {
+                    levelControl
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                    Text(rejected
+                         ? "Adjust a nearby step first to keep volume rising evenly."
+                         : limited ? "Volume limit reached at this step." : "Applies to Mac audio. The volume limit still applies.")
+                        .font(.caption).foregroundStyle(Color.paper62)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: Space.s)
+                    if speaker.masterCurve != nil {
+                        Button("Reset") { store.resetMasterCurve(for: speaker); rejected = false }
+                            .buttonStyle(SecondaryButtonStyle(accent: true))
+                            .accessibilityLabel("Reset \(speaker.name) Mac volume curve")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Readout plus a capsule − | + pair, the same control as the loudness match row.
+    private var levelControl: some View {
+        let low = current <= Self.range.lowerBound
+        let high = current >= Self.range.upperBound
+        return HStack(spacing: Space.s) {
+            Text("\(safeInt(current))%")
+                .font(.readout).foregroundStyle(Color.paper62)
+                .contentTransition(.numericText())
+                .animation(Motion.fade, value: current)
+            HStack(spacing: 0) {
+                Button("\u{2212}") { adjust(-Self.stepSize) }
+                    .buttonStyle(.plain).font(.captionMedium)
+                    .foregroundStyle(low ? Color.paper38 : Color.paper)
+                    .disabled(low)
+                    .accessibilityLabel("Lower \(speaker.name) level at step \(step)")
+                    .frame(width: 24, height: 18).contentShape(Rectangle())
+                Rectangle().fill(Color.white.opacity(0.12)).frame(width: 0.5, height: 10)
+                Button("+") { adjust(Self.stepSize) }
+                    .buttonStyle(.plain).font(.captionMedium)
+                    .foregroundStyle(high ? Color.paper38 : Color.paper)
+                    .disabled(high)
+                    .accessibilityLabel("Raise \(speaker.name) level at step \(step)")
+                    .frame(width: 24, height: 18).contentShape(Rectangle())
+            }
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+            .frame(height: 20)
+        }
+    }
+
+    private func adjust(_ amount: Double) {
+        var next = values
+        next[step - 1] = min(Self.range.upperBound, max(Self.range.lowerBound, next[step - 1] + amount))
+        rejected = !store.setMasterCurve(next, for: speaker)
+    }
+}
+
+/// Lip sync. Check measures it: four chirps through the room, timed by the Mac's
+/// microphone, set the correction for the receivers' own latency. The slider is
+/// still there to settle it by eye while a face is talking.
 struct LipSyncTrim: View {
     @Environment(DALIStore.self) private var store
 
     private var trim: Int { safeInt(store.delayTrimMs.rounded()) }
+
+    private var checkNote: String? {
+        switch store.syncCheck {
+        case .idle: nil
+        case .listening: "Listening to the room…"
+        case let .done(pictureMs, trimMs, clamped):
+            clamped
+                ? "Measured \(pictureMs) ms, more than Lip sync can reach. Set to \(trimMs > 0 ? "+" : "")\(trimMs) ms."
+                : "Measured \(pictureMs) ms. Lip sync set to \(trimMs > 0 ? "+" : "")\(trimMs) ms."
+        case let .failed(message): message
+        }
+    }
 
     var body: some View {
         @Bindable var store = store
@@ -248,6 +406,11 @@ struct LipSyncTrim: View {
             HStack {
                 Text("Lip sync").font(.body13).foregroundStyle(Color.paper)
                 Spacer()
+                Button(store.syncCheck == .listening ? "Checking…" : "Check") { store.checkSync() }
+                    .buttonStyle(SecondaryButtonStyle(accent: false))
+                    .font(.caption)
+                    .disabled(!store.canCheckSync)
+                    .help("Plays four short chirps and times them with the Mac's microphone, then sets Lip sync. The room is quiet for about five seconds.")
                 if trim != 0 {
                     Button("Reset") { store.delayTrimMs = 0 }
                         .buttonStyle(SecondaryButtonStyle(accent: true))
@@ -263,15 +426,50 @@ struct LipSyncTrim: View {
                                       set: { store.delayTrimMs = ($0 / 100 * 800 - 400).rounded() }))
                 .accessibilityLabel("Lip sync trim")
                 .help("Drag while a face is talking until the mouth matches the sound. Left shows the picture sooner.")
+            if let checkNote {
+                Text(checkNote)
+                    .font(.caption)
+                    .foregroundStyle(Color.paper62)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            }
         }
+        .animation(Motion.fade, value: store.syncCheck)
     }
 }
 
 struct EngineSettings: View {
     @Environment(DALIStore.self) private var store
+    @Environment(\.openWindow) private var openWindow
+    @State private var apple = AppleSender.shared
+
+    private var senderFooter: String {
+        apple.isSelected
+            ? "Beta. About two seconds behind. Replaces the DALI sound engine."
+            : "Short delay with automatic video sync."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xl) {
+            if AppleSender.betaVisible {
+            SettingsGroup(title: "Sender", footer: senderFooter) {
+                SettingLine(title: "Play with") {
+                    Picker("Play with", selection: $apple.isSelected) {
+                        Text("DALI").tag(false)
+                        Text("Apple (beta)").tag(true)
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    .frame(width: 196)
+                    .help("Choose how sound is sent to the room. Switching stops the current sound.")
+                }
+                if apple.isSelected {
+                    SettingLine(title: "Speakers", detail: apple.speakersSummary) {
+                        Button("Choose…") { openWindow(id: "apple-test") }
+                            .buttonStyle(SecondaryButtonStyle(accent: true))
+                    }
+                }
+            }
+            }
             SettingsGroup(title: "Video sync") {
                 SettingLine(title: "Automatic video sync") {
                     Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
@@ -280,7 +478,7 @@ struct EngineSettings: View {
                 LipSyncTrim()
             }
             SettingsGroup(footer: "DALI \(Self.appVersion) (\(Self.appBuild)) · OwnTone 29.2") {
-                SettingLine(title: "Engine") {
+                SettingLine(title: "Sound engine", detail: "Restart it if speakers stop responding.") {
                     HStack(spacing: Space.l) {
                         Button("Open log") {
                             let log = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -290,6 +488,8 @@ struct EngineSettings: View {
                         .buttonStyle(SecondaryButtonStyle())
                         Button("Restart") { store.restartEngine() }
                             .buttonStyle(SecondaryButtonStyle(accent: true))
+                            .disabled(apple.isSelected)
+                            .help(apple.isSelected ? "The engine is off while Apple AirPlay is selected" : "Restart the sound engine")
                     }
                 }
             }
