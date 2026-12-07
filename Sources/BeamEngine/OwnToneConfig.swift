@@ -92,6 +92,7 @@ public struct OwnToneConfig: Sendable {
             name = "Beam"
             port = \(port)
             directories = { \(Self.quoted(mediaDir.path)), \(Self.quoted(musicDir.path)) }
+            filepath_ignore = { "\\\\.musiclibrary/" }
             pipe_autostart = true
             filescan_disable = \(skipInitialScan ? "true" : "false")
             // Pin the pipe end to the exact format the capture side feeds

@@ -79,6 +79,7 @@ final class BeamEngineTests: XCTestCase {
         XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeUnknown)   // FIFO reports as unknown
         let conf = try String(contentsOf: cfg.confFile, encoding: .utf8)
         XCTAssertTrue(conf.contains("pipe_autostart = true"))
+        XCTAssertTrue(conf.contains("filepath_ignore = { \"\\\\.musiclibrary/\" }"))
         XCTAssertTrue(conf.contains("filescan_disable = false"))
         XCTAssertTrue(conf.contains("vacuum = false"))
         XCTAssertTrue(conf.contains("trusted_networks = { \"localhost\" }"))
