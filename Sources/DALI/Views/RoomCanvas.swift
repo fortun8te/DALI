@@ -30,6 +30,9 @@ struct RoomCanvas: View {
     @State private var backChangedAt: Date?
     @State private var recentBeats: [Date] = []
     @State private var coastTick = 0
+    @State private var searchStartedAt: Date?
+    @State private var searchEndedAt: Date?
+    @State private var wentLiveAt: Date?
 
     var body: some View {
         GeometryReader { geo in
@@ -72,7 +75,17 @@ struct RoomCanvas: View {
             recentBeats.append(playedAt)
             if recentBeats.count > 3 { recentBeats.removeFirst(recentBeats.count - 3) }
         }
-        .onChange(of: store.phase) { _, _ in coast() }
+        .onChange(of: store.phase, initial: true) { old, new in
+            let now = Date()
+            if new == .starting {
+                if searchStartedAt == nil || searchEndedAt != nil { searchStartedAt = now }
+                searchEndedAt = nil
+            } else if old == .starting {
+                searchEndedAt = now
+                if new == .streaming { wentLiveAt = now }
+            }
+            coast()
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Room")
         .accessibilityValue(store.statusText)
@@ -118,7 +131,6 @@ struct RoomCanvas: View {
     // MARK: the light
 
     private func drawLight(_ ctx: GraphicsContext, size: CGSize, now: Date) {
-        let t = now.timeIntervalSinceReferenceDate
         // The store republishes the levels at ~30 Hz. Read inside the Canvas
         // they are OBSERVED, so each publish invalidated this canvas on top of
         // the 20 fps timeline — up to ~50 redraws a second against the 20 the
@@ -134,7 +146,15 @@ struct RoomCanvas: View {
         // Connecting: pools breathe on the spec's 1.2 s ease — the only
         // repeating motion, and it means something.
         let connecting = store.phase == .starting
-        let breath = connecting && motion ? 0.5 - 0.5 * cos(2 * .pi * t / 2.4) : 0
+        // The search fades in when connecting starts and out when it ends,
+        // so the hand-off to live light has no jump.
+        let searchElapsed = searchStartedAt.map { now.timeIntervalSince($0) } ?? 0
+        var search = 0.0
+        if motion {
+            if connecting { search = smoothstep(searchElapsed / 0.35) }
+            else if let ended = searchEndedAt { search = 1 - smoothstep(now.timeIntervalSince(ended) / 0.55) }
+        }
+        let breath = search > 0 ? 0.5 - 0.5 * cos(2 * .pi * searchElapsed / 2.4) : 0
 
         let pairs: [(RoomSpeaker?, Cabinet, Date?)] = [
             (store.front, .opticon2, frontChangedAt),
@@ -153,20 +173,24 @@ struct RoomCanvas: View {
             let vol = Double(store.effectiveVolume(speaker)) / 100
             var energy = (0.12 + 0.88 * pow(level, 0.9)) * (0.55 + 0.45 * vol) * presence
             if speaker.health == .trouble { energy *= 0.45 }
-            let light = max(presence, connecting && speaker.enabled ? 0.25 + 0.45 * breath : 0)
+            let light = max(presence, speaker.enabled ? (0.25 + 0.45 * breath) * search : 0)
             roomLight = max(roomLight, presence)
             resolved.append((cabinet, light, energy, speaker))
         }
 
         RoomArt.drawRoomGlow(ctx, size: size, light: roomLight, level: level, bass: bass)
-        if connecting && motion { RoomArt.drawSearch(ctx, from: me, size: size, time: t) }
+        if search > 0.01 { RoomArt.drawSearch(ctx, from: me, size: size, elapsed: searchElapsed, gain: search) }
+        // Connected: one brighter ring leaves the listener as the room goes live.
+        if motion, let a = shot(since: wentLiveAt, now: now, duration: 0.95, delay: 0) {
+            RoomArt.drawConfirm(ctx, from: me, size: size, progress: a)
+        }
 
         for (cabinet, light, energy, speaker) in resolved {
             for p in RoomLayout.positions(cabinet, in: size) {
                 let aim = atan2(me.y - p.y, me.x - p.x)
                 // While connecting, a speaker flares as a ring from the listener reaches it.
-                let flare = connecting && motion && speaker.enabled
-                    ? RoomArt.searchFlare(distance: hypot(p.x - me.x, p.y - me.y), size: size, time: t) : 0
+                let flare = search > 0.01 && speaker.enabled
+                    ? search * RoomArt.searchFlare(distance: hypot(p.x - me.x, p.y - me.y), size: size, elapsed: searchElapsed) : 0
                 RoomArt.drawPool(ctx, at: p, aim: aim, cabinet: cabinet, light: max(light, flare), energy: energy)
                 guard motion, store.isLit(speaker) else { continue }
                 if let a = shot(since: cabinet == .opticon2 ? frontChangedAt : backChangedAt,
