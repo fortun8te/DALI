@@ -344,8 +344,8 @@ struct SpeakerControlRow: View {
                     Text(status).font(.caption).foregroundStyle(speaker.available ? Color.paper38 : Color.amber)
                 }
                 Spacer(minLength: Space.xs)
-                Toggle(speaker.name, isOn: Binding(get: { speaker.enabled }, set: { if $0 != speaker.enabled { store.toggle(speaker) } }))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.mini).tint(Color.white.opacity(0.58))
+                GlassSwitch(title: speaker.name,
+                            isOn: Binding(get: { speaker.enabled }, set: { if $0 != speaker.enabled { store.toggle(speaker) } }))
                     .disabled(store.phase == .starting || mustKeepPlaying || (!speaker.available && !speaker.enabled))
                     .help(mustKeepPlaying ? "Stop the room to switch off the last speaker" : "Use this speaker")
             }
@@ -370,19 +370,27 @@ struct ErrorCard: View {
             Image(systemName: "exclamationmark.triangle").font(.system(size: 20)).foregroundStyle(Color.amber)
             Text(message).font(.body13).foregroundStyle(Color.paper62)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).padding(.horizontal, Space.l)
-            HStack(spacing: Space.l) {
+            VStack(spacing: Space.m) {
                 if message.localizedCaseInsensitiveContains("permission") {
                     Button("Open System Settings") {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
                     }
                     .buttonStyle(SecondaryButtonStyle(accent: true))
                 }
-                Button("Try again") { store.retryAfterError() }.buttonStyle(SecondaryButtonStyle(accent: true))
-                Button("Restart engine") { store.restartEngine() }.buttonStyle(SecondaryButtonStyle())
+                HStack(spacing: Space.l) {
+                    Button("Try again") { store.retryAfterError() }.buttonStyle(SecondaryButtonStyle(accent: true))
+                    Button("Restart engine") { store.restartEngine() }.buttonStyle(SecondaryButtonStyle())
+                }
             }
+            .lineLimit(1).fixedSize()
             .padding(.top, Space.xs)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity).glassCard()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .glass(RoundedRectangle(cornerRadius: Radius.card, style: .continuous), clear: true, tint: Color.black.opacity(0.52))
+        .overlay {
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                .strokeBorder(Color.hairline, lineWidth: 0.5).allowsHitTesting(false)
+        }
     }
 }
 

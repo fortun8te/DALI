@@ -32,7 +32,6 @@ struct RoomCanvas: View {
     @State private var coastTick = 0
     @State private var searchStartedAt: Date?
     @State private var searchEndedAt: Date?
-    @State private var wentLiveAt: Date?
 
     var body: some View {
         GeometryReader { geo in
@@ -51,6 +50,7 @@ struct RoomCanvas: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .animation(Motion.swap, value: store.phase == .starting)
             // No tap-to-toggle here: half the drawing was an invisible off
             // switch, so clicking the window to focus it silently turned a
             // speaker off and that choice was saved (2026-10-19). Speakers are
@@ -82,7 +82,6 @@ struct RoomCanvas: View {
                 searchEndedAt = nil
             } else if old == .starting {
                 searchEndedAt = now
-                if new == .streaming { wentLiveAt = now }
             }
             coast()
         }
@@ -105,6 +104,10 @@ struct RoomCanvas: View {
             Image(nsImage: lit).resizable()
                 .opacity(on ? 1 : 0)
                 .animation(Motion.respecting(reduceMotion), value: on)
+            // Connecting: the cabinets themselves glow up and down, back after front.
+            if store.phase == .starting, speaker.enabled, !reduceMotion {
+                WakingCabinet(image: lit, delay: speaker.kind == .back ? 0.6 : 0).transition(.opacity)
+            }
         }
     }
 
@@ -154,7 +157,6 @@ struct RoomCanvas: View {
             if connecting { search = smoothstep(searchElapsed / 0.35) }
             else if let ended = searchEndedAt { search = 1 - smoothstep(now.timeIntervalSince(ended) / 0.55) }
         }
-        let breath = search > 0 ? 0.5 - 0.5 * cos(2 * .pi * searchElapsed / 2.4) : 0
 
         let pairs: [(RoomSpeaker?, Cabinet, Date?)] = [
             (store.front, .opticon2, frontChangedAt),
@@ -173,25 +175,19 @@ struct RoomCanvas: View {
             let vol = Double(store.effectiveVolume(speaker)) / 100
             var energy = (0.12 + 0.88 * pow(level, 0.9)) * (0.55 + 0.45 * vol) * presence
             if speaker.health == .trouble { energy *= 0.45 }
-            let light = max(presence, speaker.enabled ? (0.25 + 0.45 * breath) * search : 0)
+            // Connecting: each pair's light breathes softly, the back half a beat after the front.
+            let breath = 0.5 - 0.5 * cos(2 * .pi * (searchElapsed - (cabinet == .opticon2 ? 0 : 0.6)) / 2.4)
+            let light = max(presence, speaker.enabled ? (0.22 + 0.5 * breath) * search : 0)
             roomLight = max(roomLight, presence)
             resolved.append((cabinet, light, energy, speaker))
         }
 
         RoomArt.drawRoomGlow(ctx, size: size, light: roomLight, level: level, bass: bass)
-        if search > 0.01 { RoomArt.drawSearch(ctx, from: me, size: size, elapsed: searchElapsed, gain: search) }
-        // Connected: one brighter ring leaves the listener as the room goes live.
-        if motion, let a = shot(since: wentLiveAt, now: now, duration: 0.95, delay: 0) {
-            RoomArt.drawConfirm(ctx, from: me, size: size, progress: a)
-        }
 
         for (cabinet, light, energy, speaker) in resolved {
             for p in RoomLayout.positions(cabinet, in: size) {
                 let aim = atan2(me.y - p.y, me.x - p.x)
-                // While connecting, a speaker flares as a ring from the listener reaches it.
-                let flare = search > 0.01 && speaker.enabled
-                    ? search * RoomArt.searchFlare(distance: hypot(p.x - me.x, p.y - me.y), size: size, elapsed: searchElapsed) : 0
-                RoomArt.drawPool(ctx, at: p, aim: aim, cabinet: cabinet, light: max(light, flare), energy: energy)
+                RoomArt.drawPool(ctx, at: p, aim: aim, cabinet: cabinet, light: light, energy: energy)
                 guard motion, store.isLit(speaker) else { continue }
                 if let a = shot(since: cabinet == .opticon2 ? frontChangedAt : backChangedAt,
                                 now: now, duration: 0.9, delay: cabinet.delay) {
@@ -214,6 +210,21 @@ struct RoomCanvas: View {
         let e = now.timeIntervalSince(since) - delay
         guard e >= 0, e < duration else { return nil }
         return e / duration
+    }
+}
+
+/// The lit artwork breathing while the room connects.
+private struct WakingCabinet: View {
+    let image: NSImage
+    let delay: Double
+    @State private var up = false
+
+    var body: some View {
+        Image(nsImage: image).resizable()
+            .opacity(up ? 0.6 : 0.08)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true).delay(delay)) { up = true }
+            }
     }
 }
 

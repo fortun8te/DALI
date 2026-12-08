@@ -248,6 +248,7 @@ struct GlassSwitch: View {
         let isOn: Bool
         let pressed: Bool
         @State private var hovering = false
+        @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         private static let springy = Animation.spring(response: 0.34, dampingFraction: 0.68)
 
@@ -269,6 +270,7 @@ struct GlassSwitch: View {
                     .offset(x: isOn ? travel : -travel)
             }
             .frame(width: 38, height: 22).contentShape(track)
+            .opacity(enabled ? 1 : 0.4)
             .onHover { hovering = $0 }
             .animation(reduceMotion ? nil : Self.springy, value: isOn)
             .animation(reduceMotion ? nil : Self.springy, value: pressed)

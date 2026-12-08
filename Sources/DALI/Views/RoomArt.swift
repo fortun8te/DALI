@@ -330,59 +330,6 @@ enum RoomArt {
     }
 
     /// A one-shot wake leaving a cabinet: a pair going live, or a beat.
-    /// Connecting: rings of light leave the listener one after another and travel out
-    /// across the room until they have passed every speaker.
-    private static let searchPeriod = 2.1
-    private static let searchRings = 3
-
-    private static func searchReach(_ size: CGSize) -> Double { hypot(size.width, size.height) * 0.62 }
-
-    /// Ring phases, counted from the moment connecting began so the first ring
-    /// starts at the listener and the others follow one by one.
-    private static func ringPhases(elapsed: Double) -> [Double] {
-        (0..<searchRings).compactMap { ring in
-            let turns = elapsed / searchPeriod + Double(ring) / Double(searchRings)
-            guard ring == 0 || turns >= 1 else { return nil }
-            return turns.truncatingRemainder(dividingBy: 1)
-        }
-    }
-
-    static func drawSearch(_ ctx: GraphicsContext, from me: CGPoint, size: CGSize, elapsed: Double, gain: Double = 1) {
-        let reach = searchReach(size)
-        for phase in ringPhases(elapsed: elapsed) {
-            let radius = 12 + reach * easeOutCubic(phase)
-            let alpha = smoothstep(phase / 0.10) * pow(1 - phase, 1.6) * gain
-            guard alpha > 0.004 else { continue }
-            let circle = Path(ellipseIn: CGRect(x: me.x - radius, y: me.y - radius, width: radius * 2, height: radius * 2))
-            ctx.stroke(circle, with: .color(Color.bloomPeriwinkle.opacity(0.035 * alpha)), lineWidth: 14)
-            ctx.stroke(circle, with: .color(Color.bloomPeriwinkle.opacity(0.10 * alpha)), lineWidth: 5)
-            ctx.stroke(circle, with: .color(Color.bloomHighlight.opacity(0.34 * alpha)), lineWidth: 0.9)
-        }
-    }
-
-    /// One brighter, faster ring when the room goes live.
-    static func drawConfirm(_ ctx: GraphicsContext, from me: CGPoint, size: CGSize, progress: Double) {
-        let radius = 12 + searchReach(size) * easeOutCubic(progress)
-        let alpha = smoothstep(progress / 0.06) * pow(1 - progress, 1.3)
-        guard alpha > 0.004 else { return }
-        let circle = Path(ellipseIn: CGRect(x: me.x - radius, y: me.y - radius, width: radius * 2, height: radius * 2))
-        ctx.stroke(circle, with: .color(Color.bloomPeriwinkle.opacity(0.06 * alpha)), lineWidth: 18)
-        ctx.stroke(circle, with: .color(Color.bloomPeriwinkle.opacity(0.16 * alpha)), lineWidth: 6)
-        ctx.stroke(circle, with: .color(Color.bloomHighlight.opacity(0.55 * alpha)), lineWidth: 1.1)
-    }
-
-    /// 0...1: how much a ring is passing this distance from the listener right now.
-    static func searchFlare(distance: Double, size: CGSize, elapsed: Double) -> Double {
-        let reach = searchReach(size)
-        var flare = 0.0
-        for phase in ringPhases(elapsed: elapsed) {
-            let radius = 12 + reach * easeOutCubic(phase)
-            let gap = (radius - distance) / 34
-            flare = max(flare, exp(-gap * gap) * pow(1 - phase, 0.6))
-        }
-        return flare * 0.9
-    }
-
     static func drawPulse(_ ctx: GraphicsContext, at p: CGPoint, aim: Double, progress: Double,
                           from r0: CGFloat, to r1: CGFloat, alpha: Double) {
         let e = easeOutCubic(progress)

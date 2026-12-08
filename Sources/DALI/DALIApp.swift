@@ -16,6 +16,7 @@ struct DALIApp: App {
                 }
             }
             .background(WindowConfigurator())
+            .background(PreviewHooks())
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
@@ -128,6 +129,24 @@ private struct MenuBarPanel: View {
         SettingsLink { Text("Settings…") }.keyboardShortcut(",", modifiers: [.command])
         Divider()
         Button("Quit DALI") { NSApp.terminate(nil) }
+    }
+}
+
+/// UI harness only (`DALI_PREVIEW=1`): `DALI_PREVIEW_OPEN=settings|setup`
+/// opens that window on launch so it can be screenshotted. Inert otherwise.
+private struct PreviewHooks: View {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0).task {
+            guard DALIStore.isPreview else { return }
+            switch ProcessInfo.processInfo.environment["DALI_PREVIEW_OPEN"] {
+            case "settings": openSettings()
+            case "setup": openWindow(id: "setup")
+            default: break
+            }
+        }
     }
 }
 

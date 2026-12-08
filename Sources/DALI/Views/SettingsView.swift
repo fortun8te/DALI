@@ -38,7 +38,8 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.l) {
-                    Text(section.rawValue).font(.emphasis).foregroundStyle(Color.paper).padding(.leading, Space.m)
+                    Text(section.rawValue).font(.emphasis).foregroundStyle(Color.paper)
+                        .padding(.leading, Space.m).padding(.top, Space.s)
                     switch section {
                     case .general: GeneralSettings()
                     case .room: RoomSettings()
@@ -108,8 +109,7 @@ struct GeneralSettings: View {
         VStack(alignment: .leading, spacing: Space.xl) {
             SettingsGroup {
                 SettingLine(title: "Launch at login") {
-                    Toggle("Launch at login", isOn: $launchAtLogin)
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(.accentBlue)
+                    GlassSwitch(title: "Launch at login", isOn: $launchAtLogin)
                         .onChange(of: launchAtLogin) { _, on in
                             do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
                             catch { launchAtLogin = !on }
@@ -364,7 +364,7 @@ struct EngineSettings: View {
                 LipSyncTrim()
             }
             SettingsGroup(footer: "DALI \(Self.appVersion) (\(Self.appBuild)) · OwnTone 29.2") {
-                SettingLine(title: "Sound engine", detail: "Restart it if speakers stop responding.") {
+                SettingLine(title: "Sound engine") {
                     HStack(spacing: Space.l) {
                         Button("Open log") {
                             let log = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -374,7 +374,7 @@ struct EngineSettings: View {
                         .buttonStyle(SecondaryButtonStyle())
                         Button("Restart") { store.restartEngine() }
                             .buttonStyle(SecondaryButtonStyle(accent: true))
-                            .help("Restart the sound engine")
+                            .help("Restart it if speakers stop responding")
                     }
                 }
             }

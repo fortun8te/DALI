@@ -683,7 +683,45 @@ final class DALIStore {
 
     nonisolated static let isPreview: Bool = ProcessInfo.processInfo.environment["DALI_PREVIEW"] == "1"
 
-    func applyPreviewState() {}
+    /// UI harness only (`DALI_PREVIEW=1`): fake speakers and levels for screenshots.
+    func applyPreviewState() {
+        let env = ProcessInfo.processInfo.environment
+        speakers = [
+            RoomSpeaker(id: "preview-front", name: "MICHAEL D", type: "AirPlay 2",
+                        kind: .front, enabled: true, relVolume: 100, health: .live),
+            RoomSpeaker(id: "preview-back", name: "MICHAEL S", type: "AirPlay 2",
+                        kind: .back, enabled: true, relVolume: 100, health: .live),
+        ]
+        audioLevel = 0.62; bassLevel = 0.5; trebleLevel = 0.4; midLevel = 0.55
+        switch env["DALI_PREVIEW_PHASE"] {
+        case "idle": break
+        case "starting": phase = .starting
+        default: phase = .streaming
+        }
+        // Preview only: a made-up music signal so the animation can be screenshotted.
+        if env["DALI_PREVIEW_ANIMATE"] == "1" {
+            Task { @MainActor [weak self] in
+                var t = 0.0, lastBeat = 0.0
+                while let self, !Task.isCancelled {
+                    t += 0.033
+                    self.audioLevel = min(1, max(0, 0.45 + 0.30 * sin(t * 1.9) * sin(t * 0.55) + 0.12 * sin(t * 7.3)))
+                    self.bassLevel = min(1, max(0, 0.5 + 0.45 * sin(t * 3.1)))
+                    self.trebleLevel = min(1, max(0, 0.4 + 0.4 * sin(t * 5.3 + 1)))
+                    self.midLevel = min(1, max(0, 0.45 + 0.4 * sin(t * 2.3 + 2) * sin(t * 0.9)))
+                    // A made-up spectrum shaped like music: strong low end, falling away, each band with its own pulse.
+                    self.spectrum = (0..<32).map { k in
+                        let x = Double(k) / 31
+                        let body = 0.62 * exp(-x * 1.6) + 0.12
+                        let pulse = 0.5 + 0.5 * sin(t * (1.3 + 0.37 * Double(k % 7)) + Double(k) * 1.9)
+                        let hit = max(0, sin(t * 6.0 - x * 4)) * (1 - x) * 0.25
+                        return Float(min(1, max(0, body * (0.55 + 0.6 * pulse) + hit)))
+                    }
+                    if t - lastBeat > 0.52 { lastBeat = t; self.beatPlayedAt = Date(); self.beatCount += 1 }
+                    try? await Task.sleep(for: .milliseconds(33))
+                }
+            }
+        }
+    }
 
     @ObservationIgnored private lazy var volumeObserver = SystemVolumeObserver()
     var desiredSystemVolume: Double = 0.5
