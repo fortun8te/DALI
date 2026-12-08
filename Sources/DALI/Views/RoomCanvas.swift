@@ -76,7 +76,6 @@ struct RoomCanvas: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Room")
         .accessibilityValue(store.statusText)
-        .accessibilityHint("Click the front or back half to switch that pair on or off")
     }
 
     // MARK: cabinets

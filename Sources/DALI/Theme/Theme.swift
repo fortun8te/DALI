@@ -90,6 +90,9 @@ enum Motion {
     static let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
     static let fade = Animation.easeOut(duration: 0.16)
     static let press = Animation.easeOut(duration: 0.12)
+    /// Text and card swaps: slow enough to read as a change, not a flicker.
+    static let swap = Animation.easeInOut(duration: 0.22)
+    static let grab = Animation.spring(response: 0.24, dampingFraction: 0.7)
     static let pulse = Animation.easeInOut(duration: 1.2).repeatForever(autoreverses: true)
     static func respecting(_ reduce: Bool, _ animation: Animation = spring) -> Animation? { reduce ? nil : animation }
 }
@@ -154,17 +157,23 @@ struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { BodyView(configuration: configuration) }
     private struct BodyView: View {
         let configuration: Configuration
+        @State private var hovering = false
         @Environment(\.isEnabled) private var enabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
             configuration.label
                 .font(.body13Medium)
                 .foregroundStyle(Color.paper.opacity(enabled ? 1 : 0.38))
                 .frame(maxWidth: .infinity, minHeight: PanelMetrics.buttonHeight, maxHeight: PanelMetrics.buttonHeight)
-                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                .background(shape.fill(Color.white.opacity(enabled && hovering ? 0.045 : 0)))
+                .contentShape(shape)
                 .glassPill(interactive: true)
                 .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+                .onHover { hovering = $0 }
                 .animation(Motion.press, value: configuration.isPressed)
+                .animation(Motion.fade, value: hovering)
+                .animation(Motion.fade, value: enabled)
         }
     }
 }
@@ -197,16 +206,21 @@ struct IconButtonStyle: ButtonStyle {
         let glass: Bool
         @State private var hovering = false
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         var body: some View {
             let base = configuration.label
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(enabled ? (hovering ? Color.paper : Color.paper.opacity(0.8)) : Color.paper38)
                 .frame(minWidth: 28, minHeight: 28)
                 .padding(.horizontal, glass ? 4 : 0)
+                .background(RoundedRectangle(cornerRadius: Radius.small + 2, style: .continuous)
+                    .fill(Color.white.opacity(!glass && enabled && hovering ? 0.07 : 0)))
                 .contentShape(Capsule())
             Group { if glass { base.glassPill(interactive: true) } else { base } }
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.92 : 1)
                 .onHover { hovering = $0 }
                 .animation(Motion.fade, value: hovering)
+                .animation(Motion.press, value: configuration.isPressed)
         }
     }
 }
@@ -305,6 +319,7 @@ struct DALISlider: View {
     var live = false
     var enabled = true
     @State private var grab: Double?
+    @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let knob: CGFloat = 14
 
@@ -317,7 +332,8 @@ struct DALISlider: View {
                 Capsule().fill(Color.white.opacity(0.16)).frame(height: 4)
                 Capsule().fill(fill).frame(width: x + knob / 2, height: 4)
                 Circle().fill(Color.white.opacity(enabled ? 1 : 0.45)).frame(width: knob, height: knob)
-                    .scaleEffect(grab != nil && !reduceMotion ? 1.1 : 1)
+                    .shadow(color: .black.opacity(0.35), radius: grab != nil ? 4 : 2, y: 1)
+                    .scaleEffect(reduceMotion || !enabled ? 1 : (grab != nil ? 1.16 : (hovering ? 1.07 : 1)))
                     .offset(x: x)
             }
             .frame(height: geo.size.height).contentShape(Rectangle())
@@ -332,9 +348,11 @@ struct DALISlider: View {
                     value = Double(min(max((g.location.x + off - knob / 2) / travel, 0), 1)) * 100
                 }
                 .onEnded { _ in grab = nil })
-            .animation(Motion.press, value: grab != nil)
+            .onHover { hovering = $0 }
+            .animation(Motion.grab, value: grab != nil)
+            .animation(Motion.fade, value: hovering)
         }
-        .frame(height: 20).animation(Motion.fade, value: live)
+        .frame(height: 20).animation(Motion.fade, value: live).animation(Motion.fade, value: enabled)
         .accessibilityElement(children: .ignore)
         .accessibilityValue("\(safeInt(value.rounded())) percent")
         .accessibilityAdjustableAction { dir in

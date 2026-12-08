@@ -156,6 +156,7 @@ struct PairRow: View {
                 .frame(width: 28, alignment: .trailing)
         }
         .frame(height: PanelMetrics.rowHeight)
+        .animation(Motion.fade, value: speaker.enabled)
     }
 }
 
@@ -225,8 +226,11 @@ struct NowPlayingSlot: View {
         let items = visibleItems
         ScrollView(.vertical) {
             VStack(spacing: 2) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in NowPlayingRow(item: item) }
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    NowPlayingRow(item: item).transition(.opacity.combined(with: .offset(y: 4)))
+                }
             }
+            .animation(Motion.swap, value: items.map(\.title))
         }
         .scrollDisabled(items.count <= 2)
         .frame(height: items.count > 1 ? 68 : 36)
@@ -268,6 +272,7 @@ struct NowPlayingRow: View {
                 Text(title).font(.captionMedium).foregroundStyle(Color.paper).lineLimit(1)
                 Text(detail).font(.caption).foregroundStyle(Color.paper62).lineLimit(1)
             }
+            .contentTransition(.opacity).animation(Motion.swap, value: item.title)
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if !trailing.isEmpty { Text(trailing).font(.caption).foregroundStyle(Color.paper38).lineLimit(1) }

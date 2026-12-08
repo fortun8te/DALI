@@ -13,23 +13,28 @@ struct PanelView: View {
         GlassGroup {
             VStack(spacing: 0) {
                 header.frame(height: PanelMetrics.headerHeight).padding(.bottom, Space.m)
-                Button(store.primaryVerb) { store.bigButtonTapped() }
+                Button { store.bigButtonTapped() } label: {
+                    Text(store.primaryVerb).contentTransition(.opacity)
+                        .animation(Motion.swap, value: store.primaryVerb)
+                }
                 .buttonStyle(PrimaryButtonStyle())
-                .overlay { if store.phase == .starting && !reduceMotion { ConnectingSheen() } }
+                .overlay { if store.phase == .starting && !reduceMotion { ConnectingSheen().transition(.opacity) } }
+                .animation(Motion.swap, value: store.phase == .starting)
                 .disabled(store.isError)
-                .padding(.bottom, Space.l)
+                .padding(.bottom, Space.m)
 
                 Group {
-                    if let message = store.errorMessage ?? Self.previewError { ErrorCard(message: message) }
-                    else { RoomCard() }
+                    if let message = store.errorMessage ?? Self.previewError { ErrorCard(message: message).transition(.opacity) }
+                    else { RoomCard().transition(.opacity) }
                 }
                 .frame(maxHeight: .infinity)
+                .animation(Motion.swap, value: store.isError)
 
                 PanelFooter().padding(.top, Space.m)
             }
             .padding(.horizontal, Space.l)
             .padding(.top, PanelMetrics.titlebar)
-            .padding(.bottom, 14)
+            .padding(.bottom, Space.l)
         }
         .frame(width: PanelMetrics.width, height: PanelMetrics.height)
         .background(RoomBackdrop().ignoresSafeArea())
@@ -52,6 +57,8 @@ struct PanelView: View {
                 StatusDot(tone: store.statusTone, pulsing: store.statusPulsing)
                 Text(store.statusText)
                     .font(.caption).foregroundStyle(Color.paper62)
+                    .contentTransition(.opacity)
+                    .animation(Motion.swap, value: store.statusText)
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Status: \(store.statusText)")
