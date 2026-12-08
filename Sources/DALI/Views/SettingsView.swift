@@ -217,7 +217,11 @@ struct RoomSettings: View {
     }
 
     private func placementPicker(_ kind: RoomSpeaker.Kind, excluding other: String) -> some View {
-        let names = Array(Set(store.speakers.map(\.name) + [store.frontName, store.backName].filter { !$0.isEmpty })).sorted()
+        // Found speakers sorted, then saved ones that are offline right now at the end.
+        var names = Array(Set(store.speakers.map(\.name))).sorted()
+        for saved in [store.frontName, store.backName] where !saved.isEmpty && !names.contains(saved) {
+            names.append(saved)
+        }
         let binding = Binding(get: { kind == .front ? store.frontName : store.backName },
                               set: { name in store.setPlacement(kind, for: store.speakers.first { $0.name == name }) })
         return Picker(kind == .front ? "Front" : "Back", selection: binding) {

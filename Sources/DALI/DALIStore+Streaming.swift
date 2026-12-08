@@ -12,7 +12,15 @@ extension DALIStore {
     var refill: RefillController { timingController.refill }
     var driftFreeze: String { timingController.hold }
 
-    nonisolated static func flog(_ s: String) {}
+    nonisolated static let flightLogURL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("DALI/dali-flight.log")
+
+    /// One line per second while streaming, so an audio glitch can be traced afterwards.
+    nonisolated static func flog(_ s: String) {
+        let line = "\(Date().formatted(date: .omitted, time: .standard)) \(s)\n"
+        appendLog(line, to: flightLogURL, maxBytes: 16 * 1024 * 1024)
+    }
 
     func startFlightRecorder() {
         guard backendEnabled else { return }
@@ -78,8 +86,6 @@ extension DALIStore {
             dlog("room stuck behind the Mac: \(queued)s queued behind a full engine buffer -> replaying the pipe")
             Task { [weak self] in await self?.resumePlaybackOnce(reason: "latency backlog") }
         }
-        if let event = result.event {
-        }
         let flags = [sample.dropped > 0 ? "DROP" : nil,
                      sample.discontinuity ? "CAPTURE_RESET" : nil,
                      f.maxGapMs > 120 ? "CAPTURE_GAP" : nil,
@@ -93,6 +99,7 @@ extension DALIStore {
             "\($0.name)[\($0.health) ref=\(effectiveVolume($0))]"
         }.joined(separator: " ")
         let fill = result.fill.map { String(format: "%.3f", $0) } ?? "unknown"
+        Self.flog("v2 fill_estimate=\(fill)s hold=\(result.hold) refill=\(refill.label) ratio=\(result.ratio) gain=\(captureMasterGain) source_dbfs=\(f.signalSamples > 0 ? String(format: "%.1f", f.sourceRMSDBFS) : "unknown") output_dbfs=\(f.signalSamples > 0 ? String(format: "%.1f", f.outputRMSDBFS) : "unknown") signal_samples=\(f.signalSamples) pending=\(f.pending) dropped=\(f.dropped) maxgap=\(Int(f.maxGapMs))ms api=\(queryMs)ms \(links) \(flags)")
         applyRoomDelay()
         syncBeacon.publish(streaming: true, delaySeconds: roomDelaySec)
         checkPacketLoss()
@@ -505,6 +512,7 @@ extension DALIStore {
         for i in speakers.indices { speakers[i].health = .off }
         dlog("stream stopped by user")
         phase = .idle
+        aiHealth(["phase": "idle", "status": "stopped"])
     }
 
     // MARK: Spotify Connect
@@ -713,6 +721,7 @@ extension DALIStore {
         nowTitle = ""; nowArtist = ""; nowProgress = 0; audioLevel = 0
         for i in speakers.indices { speakers[i].health = .off }
         dlog("player: stopped by user")
+        aiHealth(["phase": "idle", "status": "stopped", "mode": "player"])
     }
 
     func startNowPlayingLoop() {

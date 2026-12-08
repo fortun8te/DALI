@@ -229,6 +229,7 @@ final class DALIStore {
             "clock_anchored": capture.isClockAnchored,
             "anomalies": anomaly.isEmpty ? "none" : anomaly,
         ]
+        aiHealth(fields)
         if dropDelta > 0 {
             dlog("capture dropping: +\(dropDelta) frames/30s")
         }
@@ -459,11 +460,12 @@ final class DALIStore {
     nonisolated static let logQueue = DispatchQueue(label: "dali.log", qos: .utility)
 
     nonisolated static func appendLog(_ line: String, to url: URL, maxBytes: UInt64) {
+        if isPreview { return }   // the UI harness must never write into the live room's logs
         logQueue.async {
             let fm = FileManager.default
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? UInt64), size > maxBytes {
-                let prev = url.appendingPathExtension("prev")
+                let prev = URL(fileURLWithPath: url.path + ".1")
                 try? fm.removeItem(at: prev)
                 try? fm.moveItem(at: url, to: prev)
             }
@@ -472,6 +474,30 @@ final class DALIStore {
                 else if let fh = try? FileHandle(forWritingTo: url) { _ = try? fh.seekToEnd(); try? fh.write(contentsOf: data); try? fh.close() }
             }
         }
+    }
+
+    nonisolated static let aiLogURL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("DALI/dali-ai.jsonl")
+    nonisolated static let aiHealthURL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("DALI/dali-health.json")
+
+    /// Health snapshot for tools and agents: one line appended to dali-ai.jsonl,
+    /// and dali-health.json overwritten so "what is happening now?" needs no history.
+    func aiHealth(_ fields: [String: Any]) {
+        guard backendEnabled, !Self.isPreview else { return }
+        var payload = fields
+        payload["session"] = aiSessionID
+        payload["schema"] = 1
+        payload["ts_ms"] = Int(Date().timeIntervalSince1970 * 1000)
+        payload["event"] = "health"
+        payload["level"] = "info"
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let line = String(data: data, encoding: .utf8) else { return }
+        Self.appendLog(line + "\n", to: Self.aiLogURL, maxBytes: 2 * 1024 * 1024)
+        let url = Self.aiHealthURL
+        Self.logQueue.async { try? data.write(to: url, options: .atomic) }
     }
 
     nonisolated static func dlog(_ msg: String) {

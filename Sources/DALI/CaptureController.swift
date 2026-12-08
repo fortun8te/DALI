@@ -263,9 +263,9 @@ final class CaptureController: @unchecked Sendable {
             f.appliedCorr = total > 0 ? metrics.corrByteSum / total : 0
             let now = Self.monoNow()
             f.intervalSec = max(0.001, now - metrics.lastMetricsMono)
-            let keepRate = metrics.converterInputRate, keepOverruns = metrics.overrunsSeen
+            let keepRate = metrics.converterInputRate, keepOverruns = metrics.overrunsSeen, keepTap = metrics.lastTapNs
             metrics = MetricsState()
-            metrics.converterInputRate = keepRate; metrics.overrunsSeen = keepOverruns
+            metrics.converterInputRate = keepRate; metrics.overrunsSeen = keepOverruns; metrics.lastTapNs = keepTap
             metrics.lastMetricsMono = now
             return f
         }
@@ -289,9 +289,9 @@ final class CaptureController: @unchecked Sendable {
     }
 
     private func startOwned(fifoPath: String, muteLocal: Bool, source: ProcessTap.Source, requestedSession: Int) throws {
-        let (session, token, pipe, staleFifo): (Int, Int, FIFOWriter, FIFOWriter?) = try lock.withLock {
+        let setup: (Int, Int, FIFOWriter, FIFOWriter?)? = try lock.withLock {
             guard sessionGeneration == requestedSession else { throw CancellationError() }
-            guard !_isRunning else { return (sessionGeneration, activeToken, fifo!, nil) }
+            guard !_isRunning else { return nil }   // a second start is a no-op
             sessionGeneration &+= 1; activeToken &+= 1
             let pipe = FIFOWriter(path: fifoPath)
             let stale = fifo
@@ -304,7 +304,7 @@ final class CaptureController: @unchecked Sendable {
             stallAttempts = 0; recoveryFailures = 0; recoveryScheduled = false; metrics.overrunsSeen = 0
             return (sessionGeneration, activeToken, pipe, stale)
         }
-        guard staleFifo != nil || tap == nil else { return }
+        guard let (session, token, pipe, staleFifo) = setup else { return }
         staleFifo?.closePipe()
         let micNow = micInUse(source)
         lock.withLock { if sessionGeneration == session { _ = callDuck.update(micInUse: micNow, now: Self.monoNow()) } }
@@ -410,7 +410,12 @@ final class CaptureController: @unchecked Sendable {
             zeroBufferRun = 0; heardAudioSinceBuild = false; silentSec = 0; sourceSilent = false
             stallAttempts = 0; recoveryFailures = 0
             speakerTest = nil; syncProbe = nil
-            metrics = MetricsState(); visual = VisualState(); spectrumAnalyzer.reset()
+            metrics = MetricsState(); spectrumAnalyzer.reset()
+            // Levels and spectrum reset; beat history and loudness references carry over, as before.
+            var fresh = VisualState()
+            fresh.beatCount = visual.beatCount; fresh.audioClock = visual.audioClock; fresh.lastBeatAt = visual.lastBeatAt
+            fresh.refDb = visual.refDb; fresh.slowDb = visual.slowDb
+            visual = fresh
             lifecycleQueue.async { [self] in old.0?.stop(); removeWakeObserver() }
             return old
         }
@@ -488,6 +493,7 @@ final class CaptureController: @unchecked Sendable {
                 return true
             }
             guard admit else { return nil }
+            FileHandle.standardError.write(Data("CaptureController: rebuilding tap (\(reason))\n".utf8))
             return rebuildOwned(fifoPath: p.fifoPath, muteLocal: p.muteLocal, source: p.source,
                                 expectedSession: session, keepRunningOnFailure: true)
         }
@@ -653,42 +659,44 @@ final class CaptureController: @unchecked Sendable {
             let bands = data.withUnsafeBytes { self.spectrumAnalyzer.push(stereo: $0.bindMemory(to: Int16.self)) }
             self.lock.withLock {
                 guard self._isRunning, self.sessionGeneration == session, self.activeToken == token else { return }
-                self.visual.lpSlow = lpSlow; self.visual.lpMid = lpMid
+                // Work on a copy: passing two fields of self.visual inout while reading it trips Swift's exclusivity check.
+                var v = self.visual
+                defer { self.visual = v }
+                v.lpSlow = lpSlow; v.lpMid = lpMid
                 let dt = data.count > 0 ? Double(data.count) / 176_400.0 : 0.0105
                 let aSlow = 1 - exp(-dt / 1.0)
+                let primed = v.levelPrimed
                 func band(_ x: Double, _ slow: inout Double, _ ref: inout Double) -> (Double, Double) {
                     let d = max(x, -90)
-                    if !self.visual.levelPrimed { slow = d; ref = d }
+                    if !primed { slow = d; ref = d }
                     slow += (d - slow) * aSlow
                     ref = max(d, ref - 0.07, -45)
                     let loud = max(0, min(1, 1 + (d - ref) / 20))
                     let onset = max(0, min(1, (d - slow) / 5))
                     return (max(0, min(1, 0.28 * loud + 0.72 * onset)), onset)
                 }
-                let (l, _) = band(instant, &self.visual.slowDb.level, &self.visual.refDb.level)
-                let (b, bOnset) = band(bass, &self.visual.slowDb.bass, &self.visual.refDb.bass)
-                let (t, _) = band(treble, &self.visual.slowDb.treble, &self.visual.refDb.treble)
-                let (m, _) = band(mid, &self.visual.slowDb.mid, &self.visual.refDb.mid)
-                self.visual.levelPrimed = true; self.visual.lastLevelAt = capturedAt
-                self.visual.audioClock += dt
-                if bOnset > 0.55, self.visual.audioClock - self.visual.lastBeatAt > 0.22 {
-                    self.visual.lastBeatAt = self.visual.audioClock
-                    self.visual.beatCount &+= 1; self.visual.lastBeatWallAt = capturedAt
+                let (l, _) = band(instant, &v.slowDb.level, &v.refDb.level)
+                let (b, bOnset) = band(bass, &v.slowDb.bass, &v.refDb.bass)
+                let (t, _) = band(treble, &v.slowDb.treble, &v.refDb.treble)
+                let (m, _) = band(mid, &v.slowDb.mid, &v.refDb.mid)
+                v.levelPrimed = true; v.lastLevelAt = capturedAt
+                v.audioClock += dt
+                if bOnset > 0.55, v.audioClock - v.lastBeatAt > 0.22 {
+                    v.lastBeatAt = v.audioClock
+                    v.beatCount &+= 1; v.lastBeatWallAt = capturedAt
                 }
-                self.visual.level = l > self.visual.level ? l : self.visual.level * 0.86 + l * 0.14
-                self.visual.bass = b > self.visual.bass ? b : self.visual.bass * 0.82 + b * 0.18
-                self.visual.treble = t > self.visual.treble ? t : self.visual.treble * 0.84 + t * 0.16
-                self.visual.mid = m > self.visual.mid ? m : self.visual.mid * 0.84 + m * 0.16
+                v.level = l > v.level ? l : v.level * 0.86 + l * 0.14
+                v.bass = b > v.bass ? b : v.bass * 0.82 + b * 0.18
+                v.treble = t > v.treble ? t : v.treble * 0.84 + t * 0.16
+                v.mid = m > v.mid ? m : v.mid * 0.84 + m * 0.16
                 if let bands {
-                    for i in bands.indices where i < self.visual.spectrum.count {
-                        self.visual.spectrum[i] = bands[i] > self.visual.spectrum[i] ? bands[i] : self.visual.spectrum[i] * 0.8 + bands[i] * 0.2
-                        self.visual.peakSpectrum[i] = max(self.visual.peakSpectrum[i], bands[i])
+                    for i in bands.indices where i < v.spectrum.count {
+                        v.spectrum[i] = bands[i] > v.spectrum[i] ? bands[i] : v.spectrum[i] * 0.8 + bands[i] * 0.2
+                        v.peakSpectrum[i] = max(v.peakSpectrum[i], bands[i])
                     }
                 }
-                self.visual.peakSinceRead = (max(self.visual.peakSinceRead.level, l),
-                                             max(self.visual.peakSinceRead.bass, b),
-                                             max(self.visual.peakSinceRead.treble, t),
-                                             max(self.visual.peakSinceRead.mid, m))
+                v.peakSinceRead = (max(v.peakSinceRead.level, l), max(v.peakSinceRead.bass, b),
+                                   max(v.peakSinceRead.treble, t), max(v.peakSinceRead.mid, m))
             }
         }
     }
