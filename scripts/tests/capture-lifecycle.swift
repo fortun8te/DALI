@@ -9,12 +9,14 @@ private func isolatedCapture(
     observeWake: Bool = false,
     beforePublish: (@Sendable () -> Void)? = nil,
     stallRebuildAfter: Double = 4,
+    midStreamStallAfter: Double? = nil,
     sourceActivity: @escaping @Sendable (ProcessTap.Source) -> Bool? = { _ in nil },
     micInUse: @escaping @Sendable (ProcessTap.Source) -> Bool = { _ in false },
     callPollInterval: Double = 0.5
 ) -> CaptureController {
     CaptureController(makeTap: makeTap, observeWake: observeWake, beforePublish: beforePublish,
-                      stallRebuildAfter: stallRebuildAfter, sourceActivity: sourceActivity,
+                      stallRebuildAfter: stallRebuildAfter,
+                      midStreamStallAfter: midStreamStallAfter ?? stallRebuildAfter, sourceActivity: sourceActivity,
                       micInUse: micInUse, callPollInterval: callPollInterval)
 }
 
@@ -98,6 +100,8 @@ private final class PipeFixture {
 @main
 private struct CaptureLifecycleTests {
     static func main() async throws {
+        try await invalidationWinsOverAStallThatHealed()
+        try await testSignalRunsWithoutTapCallbacks()
         try await stopWhileStarting()
         try await replaceDuringConversion()
         try await converterStallCannotRefreshOldAudio()
@@ -123,8 +127,117 @@ private struct CaptureLifecycleTests {
         try sourceActivityClassifiesOnlyEligibleProcesses()
         try await blockedActivityProbeCannotBlockKeepaliveOrPolluteNewTap()
         try await queuedStallBecomingIdleDoesNotSpendAnAttempt()
+        try await midStreamStallRebuildsSoonerThanAQuietOne()
         try await fakeCallDucksRoomAndRestoresAfterHangUp()
         print("PASS: production CaptureController lifecycle, stale conversion, mute/rebuild/source, stop latency and paced silence")
+    }
+
+    /// 10 Dec 2026: music was playing, the tap stopped calling back, and the room stayed
+    /// silent for six seconds before the rebuild. A stall that starts while real sound is
+    /// flowing is rebuilt after the short grace; the same stop after silent buffers, or
+    /// with the source reported idle (a pause), still waits the long one.
+    static func midStreamStallRebuildsSoonerThanAQuietOne() async throws {
+        func play(_ factory: TapFactory, _ fixture: PipeFixture, value: Float) async throws {
+            for _ in 0..<5 {
+                factory.latest.emit(value: value, rate: 44100)
+                _ = fixture.readAvailable()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        do {
+            let fixture = try PipeFixture(), factory = TapFactory()
+            let capture = isolatedCapture(makeTap: { factory.make() }, observeWake: false,
+                stallRebuildAfter: 30, midStreamStallAfter: 0.3, sourceActivity: { _ in true })
+            try await capture.startAsync(fifoPath: fixture.path)
+            defer { capture.stop() }
+            try await play(factory, fixture, value: 0.5)
+            let began = ContinuousClock.now
+            try await eventually { factory.count == 2 }
+            let took = began.duration(to: .now)
+            try expect(took > .milliseconds(200) && took < .milliseconds(1500),
+                       "Mid-stream stall was not rebuilt after the short grace (\(took))")
+        }
+        do {
+            let fixture = try PipeFixture(), factory = TapFactory()
+            let capture = isolatedCapture(makeTap: { factory.make() }, observeWake: false,
+                stallRebuildAfter: 30, midStreamStallAfter: 0.3, sourceActivity: { _ in true })
+            try await capture.startAsync(fifoPath: fixture.path)
+            defer { capture.stop() }
+            try await play(factory, fixture, value: 0)
+            try await Task.sleep(for: .milliseconds(900))
+            try expect(factory.count == 1, "A stop after silent buffers used the short mid-stream grace")
+        }
+        do {
+            let fixture = try PipeFixture(), factory = TapFactory()
+            let active = Mutex<Bool?>(true)
+            let capture = isolatedCapture(makeTap: { factory.make() }, observeWake: false,
+                stallRebuildAfter: 30, midStreamStallAfter: 1.4, sourceActivity: { _ in active.withLock { $0 } })
+            try await capture.startAsync(fifoPath: fixture.path)
+            defer { capture.stop() }
+            try await play(factory, fixture, value: 0.5)
+            active.withLock { $0 = false }
+            try await Task.sleep(for: .milliseconds(2200))
+            try expect(factory.count == 1 && capture.callbackExpectation.sourceIsInactive,
+                       "A pause after music was rebuilt as a mid-stream stall")
+        }
+    }
+
+    static func invalidationWinsOverAStallThatHealed() async throws {
+        let fixture = try PipeFixture(), factory = TapFactory()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let once = Mutex(true), skipped = Mutex(false)
+        let capture = isolatedCapture(makeTap: { factory.make() }, stallRebuildAfter: 0.3,
+                                      sourceActivity: { _ in true })
+        capture.onEvent = { event in
+            if event.hasPrefix("capture_recovery:"), once.withLock({ let old = $0; $0 = false; return old }) {
+                entered.signal(); release.wait()
+            }
+            if event.hasPrefix("capture_recovery_skipped:") { skipped.withLock { $0 = true } }
+        }
+        defer { release.signal(); capture.stop() }
+        try await capture.startAsync(fifoPath: fixture.path)
+        try await waitSignal(entered)
+        let old = factory.latest
+        old.onInvalidated?("tap_format_changed")
+        old.emit()
+        release.signal()
+        try await eventually { skipped.withLock { $0 } || factory.count > 1 }
+        try expect(factory.count == 2, "A fresh callback cancelled a required format change")
+        old.onInvalidated?("aggregate_dead")
+        factory.latest.emit()
+        try expect(factory.count == 2 && old.stops == 1, "The old callback scheduled a second recovery")
+    }
+
+    static func testSignalRunsWithoutTapCallbacks() async throws {
+        let fixture = try PipeFixture(), factory = TapFactory()
+        let capture = isolatedCapture(makeTap: { factory.make() }, sourceActivity: { _ in false })
+        defer { capture.stop() }
+        try await capture.startAsync(fifoPath: fixture.path)
+        func check(_ output: SpeakerTestSignal.Output?, left: Bool, right: Bool) async throws {
+            capture.setSpeakerTest(output)
+            // Read continuously so the private pipe never fills with the
+            // previous sound. Skip the first quantum and its 5 ms ramp.
+            var bytes = [UInt8]()
+            try await eventually { bytes += fixture.readAvailable(); return bytes.count >= 3 * 8820 }
+            let samples = Array(bytes.suffix(4096)).withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+            let hasLeft = stride(from: 0, to: samples.count, by: 2).contains { samples[$0] != 0 }
+            let hasRight = stride(from: 1, to: samples.count, by: 2).contains { samples[$0] != 0 }
+            try expect(hasLeft == left && hasRight == right, "Wrong speaker test channels during source idle: \(String(describing: output))")
+            try expect(capture.publicationProgress.publishedBuffers == 0, "A test signal cannot count as a real tap callback")
+        }
+        try await check(.left, left: true, right: false)
+        try await check(.right, left: false, right: true)
+        try await check(.both, left: true, right: true)
+        capture.setSideFade(-1)
+        try await check(.both, left: true, right: false)
+        capture.setSideFade(1)
+        try await check(.both, left: false, right: true)
+        capture.setSideFade(0)
+        try await check(.both, left: true, right: true)
+        capture.setMasterGain(0)
+        try await check(.left, left: false, right: false)
+        capture.setMasterGain(1)
+        try await check(nil, left: false, right: false)
     }
 
     static func queuedStallBecomingIdleDoesNotSpendAnAttempt() async throws {

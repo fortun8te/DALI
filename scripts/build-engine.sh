@@ -8,7 +8,9 @@ ENGINE_PREFIX="$ROOT/build/engine-install"
 ENGINE_DEPS="$ROOT/build/engine-deps"
 export PATH="$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/opt/flex/bin:$PATH"
 export ACLOCAL_PATH="$BREW_PREFIX/share/gettext/m4${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
-export CFLAGS="-I$BREW_PREFIX/include -I$BREW_PREFIX/opt/sqlite/include -I$ENGINE_DEPS/include"
+# Setting CFLAGS replaces configure's own "-g -O2", so optimisation must be named
+# here. Without it the whole engine shipped unoptimised (found 21 Dec 2026).
+export CFLAGS="-g -O2 -I$BREW_PREFIX/include -I$BREW_PREFIX/opt/sqlite/include -I$ENGINE_DEPS/include"
 export LDFLAGS="-L$BREW_PREFIX/lib -L$BREW_PREFIX/opt/sqlite/lib -L$ENGINE_DEPS/lib"
 export PKG_CONFIG_PATH="$ENGINE_DEPS/lib/pkgconfig:$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/opt/openssl@3/lib/pkgconfig:$BREW_PREFIX/opt/sqlite/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 # Prefer Homebrew tools if installed; macOS also ships working flex/bison.
@@ -34,6 +36,9 @@ rsync -a third_party/owntone/ build/engine-src/owntone/
   cd build/engine-src/owntone
   autoreconf -fi
   ./configure --prefix="$ENGINE_PREFIX" --sysconfdir="$ENGINE_PREFIX/etc" --localstatedir="$ENGINE_PREFIX/var"
+  grep -q '^CFLAGS = .*-O2' src/Makefile || { echo 'FATAL: engine configured without optimisation'; exit 1; }
+  # make does not notice changed flags, so objects from an older configure would stay.
+  make clean
   make -j4
 )
 ./scripts/vendor-owntone.sh "$ROOT/build/engine-src/owntone/src/owntone" \

@@ -19,6 +19,7 @@ public actor SpotifySupervisor {
     private let deviceName: String
     private let bitrate: Int
     private let binaryOverride: URL?
+    private let waitForStartupPoll: @Sendable () async throws -> Void
     private let reap: @Sendable (String) -> Bool
     private let terminate: @Sendable (Process, TimeInterval) async -> Bool
     private var resolvedBinary: URL?
@@ -27,13 +28,16 @@ public actor SpotifySupervisor {
     public init(deviceName: String = "DALI", pipePath: URL, cacheDir: URL, bitrate: Int = 320) {
         self.deviceName = deviceName; self.pipePath = pipePath; self.cacheDir = cacheDir; self.bitrate = bitrate
         self.binaryOverride = nil; self.reap = Self.reapStale
+        self.waitForStartupPoll = { try await Task.sleep(for: .milliseconds(250)) }
         self.terminate = { await ManagedChildTermination.stop($0, graceSeconds: $1) }
     }
 
     init(binary: URL, pipePath: URL, cacheDir: URL,
+         waitForStartupPoll: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .milliseconds(250)) },
          terminate: @escaping @Sendable (Process, TimeInterval) async -> Bool = { await ManagedChildTermination.stop($0, graceSeconds: $1) }) {
         self.deviceName = "DALI test"; self.pipePath = pipePath; self.cacheDir = cacheDir; self.bitrate = 320
         self.binaryOverride = binary; self.reap = { _ in true }; self.terminate = terminate
+        self.waitForStartupPoll = waitForStartupPoll
     }
 
     public func setStateHandler(_ h: @escaping @Sendable (State) -> Void) { onStateChange = h }
@@ -110,6 +114,9 @@ public actor SpotifySupervisor {
             }
             do {
                 try await task.value
+                // A stop can arrive after launch succeeds but before this
+                // caller gets the actor back to publish that success.
+                guard epoch == stopEpoch else { throw CancellationError() }
                 if startTask == task { startTask = nil }
                 return
             } catch is CancellationError {
@@ -157,7 +164,7 @@ public actor SpotifySupervisor {
         }
         process = p
         for _ in 0..<4 {
-            try await Task.sleep(nanoseconds: 250_000_000)
+            try await waitForStartupPoll()
             guard gen == generation, !intentionalStop else { throw CancellationError() }
             if !p.isRunning { break }
         }

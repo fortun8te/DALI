@@ -12,8 +12,8 @@ extension DALIStore {
 
     enum SpeakerCorner: CaseIterable, Equatable {
         case frontLeft, frontRight, backLeft, backRight
-        var kind: RoomSpeaker.Kind { self == .frontLeft || self == .frontRight ? .front : .back }
-        var output: SpeakerTestSignal.Output { self == .frontLeft || self == .backLeft ? .left : .right }
+        var frontBack: Double { self == .frontLeft || self == .frontRight ? -1 : 1 }
+        var leftRight: Double { self == .frontLeft || self == .backLeft ? -1 : 1 }
         var title: String {
             switch self {
             case .frontLeft: "Front left"
@@ -24,10 +24,9 @@ extension DALIStore {
         }
     }
 
-    static let speakerTestToneSec = 1.6
-    static let speakerTestGapSec = 0.5
-
-    var isSpeakerTesting: Bool { speakerTestTask != nil }
+    var isSpeakerTesting: Bool { speakerTestTask != nil || roomFader != nil }
+    var isCircleTesting: Bool { circleRunning }
+    var isFaderTesting: Bool { roomFader != nil && !circleRunning }
     var canTestSpeakers: Bool {
         phase == .streaming && !playerMode && source != .spotify
             && syncCheck != .listening
@@ -97,18 +96,19 @@ extension DALIStore {
         let expected = roomDelaySec
         let probe = ProbeID()
         let capture = self.capture
+        let captureSession = capture.sessionID
         let recording: MicRecorder.Recording
         do {
             recording = try await MicRecorder().record(seconds: SyncProbe.patternSec + expected + 0.9) {
-                probe.set(capture.startSyncProbe())
+                probe.set(capture.startSyncProbe(expectedSession: captureSession))
             }
         } catch {
-            capture.stopSyncProbe()
+            if let id = probe.id { capture.stopSyncProbe(id: id) }
             dlog("sync check: microphone failed: \(error)")
             return .failed("Couldn't use the microphone.")
         }
         let emission = probe.id.flatMap { capture.syncProbeEmission($0) }
-        capture.stopSyncProbe()
+        if let id = probe.id { capture.stopSyncProbe(id: id) }
         guard live() else { return .failed("Playback stopped during the check.") }
         guard let emission else { return .failed("No audio reached DALI. Try again.") }
 
@@ -119,14 +119,14 @@ extension DALIStore {
                               recordingStart: recording.startSec, emittedAt: emittedAt,
                               search: 0.15...upper)
         }.value
+        guard live() else { return .failed("Playback stopped during the check.") }
         guard let result else {
             dlog("sync check: chirps not heard clearly")
             return .failed("Couldn't hear the speakers. Turn the room up a little and try again.")
         }
         let output = DeviceLatency.defaultDevice(input: false).map(DeviceLatency.outputSeconds) ?? 0
         let pictureSec = result.delaySec - output
-        let decoderSec = engineRearDirect == true ? 0 : 512.0 / 44100.0
-        let modelSec = RoomDelayPolicy.seconds(startBufferMs: config.startBufferMs, trimMs: 0) + decoderSec
+        let modelSec = RoomDelayPolicy.seconds(startBufferMs: config.startBufferMs, trimMs: 0)
         let wanted = ((pictureSec - modelSec) * 1_000).rounded()
         let trim = min(max(wanted, -400), 400)
         let previous = delayTrimMs
@@ -137,77 +137,16 @@ extension DALIStore {
         return .done(pictureMs: Int((pictureSec * 1_000).rounded()), trimMs: Int(trim), clamped: trim != wanted)
     }
 
-    func toggleSpeakerTest() {
-        if isSpeakerTesting { cancelSpeakerTest() } else { startSpeakerTest() }
-    }
-
-    func startSpeakerTest() {
-        guard canTestSpeakers, speakerTestTask == nil else { return }
-        let generation = streamGeneration
-        let corners = SpeakerCorner.allCases.filter { corner in
-            speakers.contains { $0.kind == corner.kind && $0.enabled && $0.available }
-        }
-        guard !corners.isEmpty else { return }
-        dlog("speaker test started")
-        capture.setSpeakerTest(.silence)
-        speakerTestPair = corners[0].kind
-        forceVolumeResync()
-        speakerTestTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            @MainActor func pause(_ seconds: Double) async -> Bool {
-                do { try await Task.sleep(for: .seconds(max(0, seconds))) } catch { return false }
-                guard !Task.isCancelled else { return false }
-                return self.streamGeneration == generation && self.phase == .streaming
-            }
-            var lastWriteAt = Date()
-            var lastWasNoise = false
-            @MainActor func put(_ output: SpeakerTestSignal.Output) {
-                self.capture.setSpeakerTest(output)
-                lastWriteAt = Date(); lastWasNoise = output != .silence
-            }
-            @MainActor func run() async {
-            await self.ensureChannelMix()
-            guard await pause(self.roomDelaySec + 0.2) else { return }
-            for corner in corners {
-                if self.speakerTestPair != corner.kind {
-                    self.speakerTestPair = corner.kind
-                    self.forceVolumeResync()
-                    guard await pause(Self.speakerTestGapSec) else { return }
-                }
-                let delay = self.roomDelaySec, tone = Self.speakerTestToneSec
-                put(corner.output)
-                if delay < tone {
-                    guard await pause(delay) else { return }
-                    self.speakerTestCorner = corner
-                    guard await pause(tone - delay) else { return }
-                    put(.silence)
-                    guard await pause(delay) else { return }
-                } else {
-                    guard await pause(tone) else { return }
-                    put(.silence)
-                    guard await pause(delay - tone) else { return }
-                    self.speakerTestCorner = corner
-                    guard await pause(tone) else { return }
-                }
-                self.speakerTestCorner = nil
-                guard await pause(Self.speakerTestGapSec) else { return }
-            }
-            }
-            await run()
-            if self.streamGeneration == generation, self.phase == .streaming {
-                if lastWasNoise { put(.silence) }
-                let remaining = self.roomDelaySec - Date().timeIntervalSince(lastWriteAt)
-                if remaining > 0 { await Task { try? await Task.sleep(for: .seconds(remaining)) }.value }
-            }
-            self.finishSpeakerTest()
-        }
-    }
-
+    /// Twice round the room. The engine moves the sound itself, sample by sample, so the
+    /// speakers stay at one volume and nothing steps.
     func toggleCircleTest() {
-        if isSpeakerTesting { cancelSpeakerTest(); return }
-        guard canTestSpeakers else { return }
+        if isCircleTesting { cancelSpeakerTest(); return }
+        guard speakerTestTask == nil, canTestSpeakers else { return }
         let generation = streamGeneration
         dlog("circle test started")
+        cornerTask?.cancel(); cornerTask = nil; nextCorner = nil
+        circleReturnsTo = roomFader?.sound
+        circleRunning = true
         capture.setSpeakerTest(.silence)
         speakerTestTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -216,31 +155,124 @@ extension DALIStore {
                 guard !Task.isCancelled else { return false }
                 return self.streamGeneration == generation && self.phase == .streaming
             }
-            defer {
-                self.circleStartedAt = nil
-                self.finishSpeakerTest()
+            // Let the room go quiet first, so moving the faders to the middle is not heard.
+            if await pause(self.roomDelaySec) {
+                self.roomFader = RoomFader(sound: .noise)
+                self.capture.setSideFade(0)
+                self.scheduleVolumePush()
+                await self.ensureChannelMix()
+                await self.setEngineCircle(true)
+                self.capture.setSpeakerTest(.both)
+                self.circleHeardAt = Date().addingTimeInterval(self.roomDelaySec)
+                _ = await pause(2 * SpeakerTestSignal.circleSeconds)
             }
-            self.circleStartedAt = .distantFuture
-            await self.ensureChannelMix()
-            guard await pause(self.roomDelaySec + 0.2) else { return }
-            self.capture.setSpeakerTest(.circle)
-            self.circleStartedAt = Date().addingTimeInterval(self.roomDelaySec)
-            guard await pause(2 * SpeakerTestSignal.circleSeconds) else { return }
-            self.capture.setSpeakerTest(.silence)
-            guard await pause(self.roomDelaySec) else { return }
+            await self.drainTestSound(generation: generation)
+            self.circleHeardAt = nil
+            await self.setEngineCircle(false)
+            guard let sound = self.circleReturnsTo, self.streamGeneration == generation, self.canTestSpeakers else {
+                self.finishSpeakerTest()
+                return
+            }
+            // Started from the faders, so hand back to them.
+            self.speakerTestTask = nil; self.circleRunning = false; self.roomFader = nil
+            self.setFader(RoomFader(sound: sound))
         }
+    }
+
+    /// Remembers an off that did not arrive; ensureChannelMix repeats it before any music.
+    func setEngineCircle(_ on: Bool) async {
+        guard backendEnabled, on || engineCircle, let id = speakers.first(where: \.available)?.id else { return }
+        engineCircle = true
+        do { try await api.setTestCircle(on, outputID: id); engineCircle = on } catch { dlog("could not switch the circle: \(error)") }
+    }
+
+    // MARK: faders
+
+    func startFaderTest(_ sound: RoomFader.Sound = .noise) {
+        guard canTestSpeakers, !isSpeakerTesting else { return }
+        dlog("fader test started")
+        setFader(RoomFader(sound: sound))
+    }
+
+    /// The one way the faders move: speakers, left and right, and the test sound together.
+    func setFader(_ next: RoomFader) {
+        guard speakerTestTask == nil, canTestSpeakers else { return }
+        cornerTask?.cancel(); cornerTask = nil; nextCorner = nil
+        capture.setSideFade(next.leftRight)
+        guard roomFader != next else { return }
+        let soundChanged = roomFader?.sound != next.sound
+        roomFader = next
+        scheduleVolumePush()
+        guard soundChanged else { return }
+        capture.setSpeakerTest(next.sound == .noise ? .both : nil)
+        Task { await ensureChannelMix() }
+    }
+
+    /// The one speaker being tested, or about to be.
+    var soloCorner: SpeakerCorner? {
+        guard isFaderTesting else { return nil }
+        return nextCorner ?? SpeakerCorner.allCases.first { $0.frontBack == roomFader?.frontBack && $0.leftRight == roomFader?.leftRight }
+    }
+
+    /// One speaker and nothing else. Front and back change at once but left and right take
+    /// the room delay to arrive, so both wait for it. Otherwise going from front right to
+    /// back left would play back right for a second on the way.
+    func playOnly(_ corner: SpeakerCorner) {
+        guard isFaderTesting, speakerTestTask == nil, canTestSpeakers, let now = roomFader else { return }
+        let next = RoomFader(sound: now.sound, frontBack: corner.frontBack, leftRight: corner.leftRight)
+        guard nextCorner != nil || now.leftRight != next.leftRight else { setFader(next); return }
+        cornerTask?.cancel()
+        nextCorner = corner
+        capture.setSideFade(corner.leftRight)
+        let delay = roomDelaySec
+        cornerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.setFader(next)
+        }
+    }
+
+    func stopFaderTest() {
+        if circleRunning { circleReturnsTo = nil; cancelSpeakerTest(); return }
+        guard isFaderTesting, let fader = roomFader, speakerTestTask == nil else { return }
+        cornerTask?.cancel(); cornerTask = nil; nextCorner = nil
+        dlog(String(format: "fader test at front/back %+.2f, left/right %+.2f", fader.frontBack, fader.leftRight))
+        guard fader.sound == .noise else { finishSpeakerTest(); return }
+        // Let the test sound already on its way play out before the other speakers come back.
+        capture.setSpeakerTest(.silence)
+        let generation = streamGeneration
+        speakerTestTask = Task { @MainActor [weak self] in
+            await self?.drainTestSound(generation: generation)
+            self?.finishSpeakerTest()
+        }
+    }
+
+    /// Waits until the room has played everything sent, even when the test was cancelled.
+    private func drainTestSound(generation: Int) async {
+        guard streamGeneration == generation, phase == .streaming else { return }
+        capture.setSpeakerTest(.silence)
+        let delay = roomDelaySec
+        await Task { try? await Task.sleep(for: .seconds(delay)) }.value
     }
 
     func cancelSpeakerTest() {
-        speakerTestTask?.cancel()
+        guard let speakerTestTask else {
+            if roomFader != nil { finishSpeakerTest() }
+            return
+        }
+        capture.setSpeakerTest(.silence)
+        speakerTestTask.cancel()
     }
 
     func finishSpeakerTest() {
         dlog("speaker test ended")
         speakerTestTask = nil
-        speakerTestCorner = nil
         speakerTestPair = nil
+        circleRunning = false; circleReturnsTo = nil
+        roomFader = nil
+        cornerTask?.cancel(); cornerTask = nil; nextCorner = nil
         capture.setSpeakerTest(nil)
+        capture.setSideFade(0)
         Task { await ensureChannelMix() }
         if phase == .streaming { forceVolumeResync() }
     }
@@ -285,4 +317,23 @@ extension DALIStore {
         return name
     }
 
+}
+
+/// Where the speaker test puts the sound: -1 is front or left, 1 is back or right.
+/// The middle is the room exactly as you set it.
+struct RoomFader: Equatable {
+    enum Sound: CaseIterable { case noise, music }
+    var sound = Sound.noise
+    var frontBack = 0.0
+    var leftRight = 0.0
+
+    /// Speakers in other rooms stay quiet, so only the room under test is heard.
+    func level(of kind: RoomSpeaker.Kind) -> Double {
+        let levels = StereoFader.levels(frontBack)
+        switch kind {
+        case .front: return levels.first
+        case .back: return levels.second
+        case .extra: return 0
+        }
+    }
 }

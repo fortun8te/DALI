@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
@@ -11,7 +12,9 @@ public final class FormatConverter {
     private var s16Scratch = [Int16]()
     private var rng: UInt32 = 0x9E3779B9
     private var volume: PCMVolumeRamp
+    private var peaks = PeakGuard()
     private var oneSidedFrames = 0
+    private var activeChannel = 0
     private var monoBlend: Float = 0
 
     public var appliedMasterGain: Double { volume.applied }
@@ -69,18 +72,32 @@ public final class FormatConverter {
             }
             let denom = Double(max(1, frames))
             let louder = max(leftSq / denom, rightSq / denom), quieter = min(leftSq / denom, rightSq / denom)
-            if louder > 1.6e-5 && quieter < louder * 0.001 { oneSidedFrames = min(oneSidedFrames + frames, 44100) }
-            else if louder > 1.6e-5 { oneSidedFrames = max(0, oneSidedFrames - frames * 2) }
-            let targetBlend: Float = oneSidedFrames >= Int(Self.pipeSampleRate * 0.15) ? 1.0 : 0.0
-            if targetBlend > 0 || monoBlend > 0.001 {
-                let step: Float = 1.0 / Float(max(1, Int(Self.pipeSampleRate * 0.05)))
-                for f in 0..<frames {
-                    monoBlend = monoBlend < targetBlend ? min(targetBlend, monoBlend + step) : max(targetBlend, monoBlend - step)
-                    if monoBlend > 0.0001 {
-                        let l = samples[f * 2], r = samples[f * 2 + 1], mono = l + r
-                        samples[f * 2] = l + (mono - l) * monoBlend
-                        samples[f * 2 + 1] = r + (mono - r) * monoBlend
+            // Fill only the missing channel, and only once two seconds of the same side
+            // say this is a one-ear recording. Sooner pulls panned intros to the middle.
+            // Genuine stereo comes back over 5 ms, so handing over never clicks.
+            let channel = leftSq >= rightSq ? 0 : 1
+            let oneSided = quieter < louder * 0.001
+            // Digital silence between words carries no channel information.
+            if louder > 0 && (!oneSided || activeChannel != channel) {
+                if monoBlend > 0 {
+                    let step: Float = 1 / Float(Self.pipeSampleRate * 0.005)
+                    for f in 0..<frames where monoBlend > 0 {
+                        monoBlend = max(0, monoBlend - step)
+                        fill(samples, frame: f, from: activeChannel)
                     }
+                }
+                oneSidedFrames = 0
+                monoBlend = 0
+                activeChannel = channel
+            }
+            if oneSided, louder > 1.6e-5 || monoBlend > 0 {
+                let threshold = Int(Self.pipeSampleRate * 2)
+                let start = min(frames, threshold - oneSidedFrames)
+                oneSidedFrames += start
+                let step: Float = 1 / Float(Self.pipeSampleRate * 0.05)
+                for f in start..<frames {
+                    monoBlend = min(1, monoBlend + step)
+                    fill(samples, frame: f, from: channel)
                 }
             }
         }
@@ -90,6 +107,7 @@ public final class FormatConverter {
         sourceMeanSquare = sourceSquares / Double(count)
         outputWasSilent = sourceSquares == 0
         volume.apply(to: samples, channels: Int(outFormat.channelCount), sampleRate: outFormat.sampleRate, gain: masterGain)
+        peaks.apply(to: samples, channels: Int(outFormat.channelCount))
 
         if s16Scratch.count < count { s16Scratch = [Int16](repeating: 0, count: count + 1024) }
         s16Scratch.withUnsafeMutableBufferPointer { dst in
@@ -100,6 +118,12 @@ public final class FormatConverter {
         outputMeanSquare = outputSquares / (Double(count) * 32768.0 * 32768.0)
         signalSampleCount = count
         return s16Scratch.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count * MemoryLayout<Int16>.size) }
+    }
+
+    private func fill(_ samples: UnsafeMutableBufferPointer<Float>, frame f: Int, from channel: Int) {
+        let source = samples[f * 2 + channel], dest = f * 2 + (1 - channel)
+        let prior = samples[dest].isFinite ? samples[dest] : 0
+        if source.isFinite { samples[dest] = prior + (source - prior) * monoBlend }
     }
 
     static func quantize(_ src: UnsafeBufferPointer<Float>, into dst: UnsafeMutableBufferPointer<Int16>, rng: inout UInt32) {
@@ -114,5 +138,44 @@ public final class FormatConverter {
             dst[i] = x.isFinite ? Int16(max(-32768, min(32767, (x * 32768.0 + (a + b - 1.0)).rounded(.toNearestOrAwayFromZero)))) : 0
         }
         rng = s
+    }
+}
+
+/// Turns the music down for the moment it would pass full scale, instead of cutting
+/// its tops off. macOS hands over more than full scale whenever two apps add up or a
+/// loud master is resampled. Below full scale it does nothing at all, bit for bit.
+struct PeakGuard {
+    static let ceiling: Float = 0.9995
+    /// The turn-down starts this long before the peak, within the buffer in hand.
+    private static let attackFrames = 64
+    private static let release: Float = 1 - expf(-1 / (0.12 * 44_100))
+    private var gain: Float = 1
+    private var curve = [Float]()
+
+    mutating func apply(to samples: UnsafeMutableBufferPointer<Float>, channels: Int) {
+        guard channels > 0, let base = samples.baseAddress, samples.count >= channels else { return }
+        var peak: Float = 0
+        vDSP_maxmgv(base, 1, &peak, vDSP_Length(samples.count))
+        // NaN fails the comparison and takes the careful path below.
+        if peak <= Self.ceiling, gain == 1 { return }
+
+        let frames = samples.count / channels
+        if curve.count < frames { curve = [Float](repeating: 1, count: frames) }
+        for f in 0..<frames {
+            var top: Float = 0
+            for c in 0..<channels { let v = abs(samples[f * channels + c]); if v.isFinite { top = max(top, v) } }
+            curve[f] = top > Self.ceiling ? Self.ceiling / top : 1
+        }
+        // Walk back from each peak so the gain is already down when it arrives.
+        var need: Float = 1, slope: Float = 0
+        for f in stride(from: frames - 1, through: 0, by: -1) {
+            if curve[f] <= need { need = curve[f]; slope = (1 - need) / Float(Self.attackFrames) }
+            else { need = min(1, need + slope); curve[f] = min(curve[f], need) }
+        }
+        for f in 0..<frames {
+            gain = min(curve[f], gain + (1 - gain) * Self.release)
+            if gain > 0.99999 { gain = 1 }
+            for c in 0..<channels { samples[f * channels + c] *= gain }
+        }
     }
 }

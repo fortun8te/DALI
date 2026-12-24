@@ -150,7 +150,12 @@ final class MicRecorder: @unchecked Sendable {
         let cont = continuation; continuation = nil
         let q = queue; queue = nil
         lock.unlock()
-        if let q { DispatchQueue.global().async { AudioQueueStop(q, true); AudioQueueDispose(q, true) } }
+        // The lock transfers sole ownership to this one teardown work item.
+        // Never block the input callback waiting for its own queue to stop.
+        if let q {
+            let teardown = DispatchWorkItem { AudioQueueStop(q, true); AudioQueueDispose(q, true) }
+            DispatchQueue.global(qos: .userInitiated).async(execute: teardown)
+        }
         cont?.resume(with: result)
     }
 }

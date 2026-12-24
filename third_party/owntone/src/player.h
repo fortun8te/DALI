@@ -148,6 +148,9 @@ int
 player_rear_direct_set(bool direct);
 
 int
+player_test_circle_set(bool on);
+
+int
 player_streaming_register(int *audio_fd, int *metadata_fd, enum media_format format, struct media_quality quality);
 
 int

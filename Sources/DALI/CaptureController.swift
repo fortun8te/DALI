@@ -21,6 +21,8 @@ final class CaptureController: @unchecked Sendable {
     private static let activityPollInterval = 0.5
     private static let activityFreshness = 1.5
     private static let silenceCutDelaySec = 0.20
+    /// Callbacks that stop this soon after real sound was flowing count as a mid-stream stall.
+    private static let midStreamWindow = 0.5
 
     struct CallbackExpectation: Sendable {
         let sourceIsInactive: Bool
@@ -85,27 +87,42 @@ final class CaptureController: @unchecked Sendable {
     private let micInUse: @Sendable (ProcessTap.Source) -> Bool
     private let callPollInterval: Double
     private let stallRebuildAfter: Double
+    private let midStreamStallAfter: Double
 
     private var tap: (any CaptureTap)?
     private var fifo: FIFOWriter?
     private var fifoPathInUse: String?
-    private var startParams: (fifoPath: String, muteLocal: Bool, source: ProcessTap.Source)?
+    private typealias StartParams = (fifoPath: String, muteLocal: Bool, source: ProcessTap.Source)
+    private var startParams: StartParams?
     private var wakeObserver: NSObjectProtocol?
     private var silenceTimer: DispatchSourceTimer?
     private var callTimer: DispatchSourceTimer?
     private var callDuck = CallDuck()
     private var desiredMasterGain = 1.0
     private var speakerTest: SpeakerTestSignal.Output?
+    private var testSignal = SpeakerTestSignal()
+    private var sideFade = 0.0
+    private var sideFader = StereoFader()
     private var syncProbe: ActiveSyncProbe?
     private var nextSyncProbeID = 0
     private var sessionGeneration = 0
     private var activeToken = 0
     private var _isRunning = false
-    private var recoveryScheduled = false
+    private enum Recovery {
+        case wake, stall(String), required(String)
+        var reason: String {
+            switch self {
+            case .wake: "wake"
+            case .stall(let message), .required(let message): message
+            }
+        }
+    }
+    private var pendingRecovery: Recovery?
     private var recoveryFailures = 0
     private var lastRecoveryMono = -1000.0
     private var stallAttempts = 0
     private var lastBufferMono = 0.0
+    private var lastAudibleTapMono = 0.0
     private var publishedBuffers: UInt64 = 0
     private var lastPublicationMono = 0.0
     private var tapLiveMono = 0.0
@@ -135,12 +152,14 @@ final class CaptureController: @unchecked Sendable {
 
     init(makeTap: @escaping @Sendable () -> any CaptureTap = { ProcessTap() },
          observeWake: Bool = true, beforePublish: (@Sendable () -> Void)? = nil,
-         stallRebuildAfter: Double = 4.0,
+         stallRebuildAfter: Double = 4.0, midStreamStallAfter: Double = 2.0,
          sourceActivity: @escaping @Sendable (ProcessTap.Source) -> Bool? = { AudioSourceActivity.isOutputActive(source: $0) },
          micInUse: @escaping @Sendable (ProcessTap.Source) -> Bool = { CallAudio.micInUseByOtherApps(source: $0) },
          callPollInterval: Double = 0.5) {
         self.makeTap = makeTap; self.observeWake = observeWake; self.beforePublish = beforePublish
-        self.stallRebuildAfter = stallRebuildAfter; self.sourceActivity = sourceActivity
+        self.stallRebuildAfter = stallRebuildAfter
+        self.midStreamStallAfter = min(stallRebuildAfter, midStreamStallAfter)
+        self.sourceActivity = sourceActivity
         self.micInUse = micInUse; self.callPollInterval = callPollInterval
     }
 
@@ -186,7 +205,29 @@ final class CaptureController: @unchecked Sendable {
     }
     private var callbackClockStart: Double { tap != nil ? max(lastBufferMono, tapLiveMono) : lastBufferMono }
 
-    func setSpeakerTest(_ output: SpeakerTestSignal.Output?) { lock.withLock { speakerTest = output } }
+    func setSpeakerTest(_ output: SpeakerTestSignal.Output?) {
+        lock.withLock {
+            if speakerTest == nil, output != nil { testSignal = SpeakerTestSignal() }
+            speakerTest = output
+        }
+    }
+
+    /// Speaker test, -1 left to 1 right. Zero leaves the audio alone.
+    func setSideFade(_ position: Double) { lock.withLock { sideFade = position } }
+
+    // Both producers reach this point in FIFO order. Keep the oscillator
+    // continuous when the source pauses or the tap changes mid-test.
+    private func renderDiagnosticLocked(into data: inout Data) {
+        if syncProbe != nil {
+            writeSyncProbeLocked(into: &data)
+        } else if let speakerTest {
+            testSignal.write(speakerTest, into: &data)
+        }
+        sideFader.apply(sideFade, to: &data)
+        guard syncProbe != nil || speakerTest != nil else { return }
+        // Advance the test clock even while muted, without leaking a tone.
+        if desiredMasterGain == 0 { data.resetBytes(in: 0..<data.count) }
+    }
     func setVisualizationEnabled(_ enabled: Bool) { visualizationEnabled.store(enabled, ordering: .relaxed) }
     func setMasterGain(_ value: Double) {
         guard value.isFinite else { return }
@@ -198,8 +239,9 @@ final class CaptureController: @unchecked Sendable {
     }
     @discardableResult func discardQueuedAudio() -> Int { lock.withLock { fifo?.discardPending() ?? 0 } }
 
-    func startSyncProbe() -> Int {
+    func startSyncProbe(expectedSession: Int? = nil) -> Int {
         lock.withLock {
+            guard _isRunning, expectedSession == nil || sessionGeneration == expectedSession else { return 0 }
             nextSyncProbeID += 1
             syncProbe = ActiveSyncProbe(id: nextSyncProbeID)
             return nextSyncProbeID
@@ -208,7 +250,11 @@ final class CaptureController: @unchecked Sendable {
     func syncProbeEmission(_ id: Int) -> UInt64? {
         lock.withLock { syncProbe?.id == id ? syncProbe?.emittedHost : nil }
     }
-    func stopSyncProbe() { lock.withLock { syncProbe = nil } }
+    func stopSyncProbe(id: Int? = nil) {
+        lock.withLock {
+            if id == nil || id == syncProbe?.id { syncProbe = nil }
+        }
+    }
 
     private func writeSyncProbeLocked(into data: inout Data) {
         guard var probe = syncProbe else { return }
@@ -298,10 +344,11 @@ final class CaptureController: @unchecked Sendable {
             pipe.beginGeneration(activeToken)
             fifo = pipe; fifoPathInUse = fifoPath; _isRunning = true
             lastFillMono = Self.monoNow(); lastBufferMono = lastFillMono; bytesWritten = 0
+            lastAudibleTapMono = 0
             publishedBuffers = 0; lastPublicationMono = 0
             sourceActive = nil; activityObservedMono = 0; sourceExpectedSinceMono = 0; activityPollMono = -1000
             startParams = (fifoPath, muteLocal, source)
-            stallAttempts = 0; recoveryFailures = 0; recoveryScheduled = false; metrics.overrunsSeen = 0
+            stallAttempts = 0; recoveryFailures = 0; pendingRecovery = nil; metrics.overrunsSeen = 0
             return (sessionGeneration, activeToken, pipe, stale)
         }
         guard let (session, token, pipe, staleFifo) = setup else { return }
@@ -358,13 +405,15 @@ final class CaptureController: @unchecked Sendable {
             guard _isRunning, let pipe = fifo, expectedSession == sessionGeneration, fifoPath == fifoPathInUse else { return nil }
             let oldTap = tap; tap = nil
             startParams = (fifoPath, muteLocal, source)
-            activeToken &+= 1; recoveryScheduled = false
+            activeToken &+= 1; pendingRecovery = nil
             pipe.beginGeneration(activeToken)
             metrics.overrunsSeen = 0; lastRecoveryMono = Self.monoNow()
             metrics.converterInputRate = 0; metrics.tapRebuildAcc += 1
             zeroBufferRun = 0; silentSec = 0
             let wasSilent = sourceSilent; sourceSilent = false; heardAudioSinceBuild = false
+            let wasMidStream = stalledMidStreamLocked
             feedingSilence = false; lastFillMono = Self.monoNow(); lastBufferMono = lastFillMono
+            lastAudibleTapMono = wasMidStream ? lastBufferMono : 0
             publishedBuffers = 0; lastPublicationMono = 0
             sourceActive = nil; activityObservedMono = 0; sourceExpectedSinceMono = 0; activityPollMono = -1000
             return (sessionGeneration, activeToken, pipe, oldTap, wasSilent)
@@ -402,14 +451,16 @@ final class CaptureController: @unchecked Sendable {
             silenceTimer = nil; callTimer = nil; callDuck = CallDuck()
             sessionGeneration &+= 1; activeToken &+= 1
             tap = nil; fifo = nil; fifoPathInUse = nil; startParams = nil
-            recoveryScheduled = false; _isRunning = false
+            pendingRecovery = nil; _isRunning = false
             lastFillMono = 0; lastBufferMono = 0; publishedBuffers = 0; lastPublicationMono = 0
+            lastAudibleTapMono = 0
             sourceActive = nil; activityObservedMono = 0; sourceExpectedSinceMono = 0; activityPollMono = -1000
             tapLiveMono = 0; feedingSilence = false; bytesWritten = 0
             targetRatio = 1.0; appliedRatio = 1.0; lastRatio = 1.0
             zeroBufferRun = 0; heardAudioSinceBuild = false; silentSec = 0; sourceSilent = false
             stallAttempts = 0; recoveryFailures = 0
             speakerTest = nil; syncProbe = nil
+            sideFade = 0; sideFader = StereoFader()
             metrics = MetricsState(); spectrumAnalyzer.reset()
             // Levels and spectrum reset; beat history and loudness references carry over, as before.
             var fresh = VisualState()
@@ -424,6 +475,17 @@ final class CaptureController: @unchecked Sendable {
     }
 
     // MARK: - Self-Healing & Activity
+
+    /// The tap's last buffers carried real sound, so missing callbacks are a stall and not a pause.
+    private var stalledMidStreamLocked: Bool {
+        lastAudibleTapMono > 0 && lastBufferMono - lastAudibleTapMono <= Self.midStreamWindow
+    }
+
+    /// Seconds without an expected callback before the tap is rebuilt. A stall that starts while
+    /// sound is playing is audible at once, so it gets the shorter grace; each attempt doubles it.
+    private var stallGraceLocked: Double {
+        (stalledMidStreamLocked ? midStreamStallAfter : stallRebuildAfter) * pow(2.0, Double(stallAttempts))
+    }
 
     private func callbackExpectationLocked(now: Double) -> CallbackExpectation {
         let inactive = sourceActive == false && activityObservedMono > 0 && now - activityObservedMono <= Self.activityFreshness
@@ -456,43 +518,51 @@ final class CaptureController: @unchecked Sendable {
         }
     }
 
-    private func requestRecovery(_ reason: String, after delay: TimeInterval, token: Int? = nil, session: Int? = nil) {
+    private func requestRecovery(_ request: Recovery, after delay: TimeInterval, token: Int? = nil, session: Int? = nil) {
         let job: (Int, Int, Double)? = lock.withLock {
-            guard _isRunning, !recoveryScheduled,
+            guard _isRunning,
                   token == nil || token == activeToken,
                   session == nil || session == sessionGeneration else { return nil }
-            recoveryScheduled = true
+            if pendingRecovery != nil {
+                // HAL reports invalidation only once. Upgrade the scheduled
+                // health check even if fresh audio has since arrived.
+                if case .required = request { pendingRecovery = request }
+                return nil
+            }
+            pendingRecovery = request
             let spacing = min(3.0 * pow(2.0, Double(min(recoveryFailures, 4))), 30.0)
             return (sessionGeneration, activeToken, max(delay, spacing - (Self.monoNow() - lastRecoveryMono)))
         }
         guard let (s, t, wait) = job else { return }
         recoveryQueue.asyncAfter(deadline: .now() + wait) { [weak self] in
-            self?.runRecovery(reason: reason, session: s, token: t)
+            self?.runRecovery(session: s, token: t)
         }
     }
 
-    private func runRecovery(reason: String, session: Int, token: Int) {
-        guard let p = lock.withLock({ _isRunning && sessionGeneration == session && activeToken == token ? startParams : nil }) else { return }
-        if reason == "wake", secondsSinceLastBuffer < 0.5 {
-            lock.withLock { if _isRunning, sessionGeneration == session, activeToken == token { recoveryScheduled = false } }
-            onEvent?("capture_recovery_skipped: wake, tap healthy")
-            return
-        }
-        onEvent?("capture_recovery: \(reason)")
+    private func runRecovery(session: Int, token: Int) {
+        guard let (p, initial) = lock.withLock({ () -> (StartParams, Recovery)? in
+            guard _isRunning, sessionGeneration == session, activeToken == token,
+                  let startParams, let pendingRecovery else { return nil }
+            return (startParams, pendingRecovery)
+        }) else { return }
+        onEvent?("capture_recovery: \(initial.reason)")
         let attempted: Bool? = lifecycleQueue.sync {
-            let admit = lock.withLock { () -> Bool in
-                guard _isRunning, activeToken == token, sessionGeneration == session else { return false }
-                if reason.hasPrefix("no tap callbacks") {
+            let reason = lock.withLock { () -> String? in
+                guard _isRunning, activeToken == token, sessionGeneration == session, let request = pendingRecovery else { return nil }
+                switch request {
+                case .wake:
+                    if Self.monoNow() - callbackClockStart < 0.5 { pendingRecovery = nil; return nil }
+                case .stall:
                     let exp = callbackExpectationLocked(now: Self.monoNow())
-                    let threshold = stallRebuildAfter * pow(2.0, Double(stallAttempts))
-                    guard !exp.sourceIsInactive, exp.secondsMissingExpectedBuffer > threshold else {
-                        recoveryScheduled = false; return false
+                    guard !exp.sourceIsInactive, exp.secondsMissingExpectedBuffer > stallGraceLocked else {
+                        pendingRecovery = nil; return nil
                     }
                     stallAttempts += 1
+                case .required: break
                 }
-                return true
+                return request.reason
             }
-            guard admit else { return nil }
+            guard let reason else { return nil }
             FileHandle.standardError.write(Data("CaptureController: rebuilding tap (\(reason))\n".utf8))
             return rebuildOwned(fifoPath: p.fifoPath, muteLocal: p.muteLocal, source: p.source,
                                 expectedSession: session, keepRunningOnFailure: true)
@@ -510,7 +580,7 @@ final class CaptureController: @unchecked Sendable {
         if let failures {
             let backoff = min(2.0 * pow(2.0, Double(min(failures - 1, 4))), 30.0)
             onEvent?("capture_recovery_failed: retry in \(Int(backoff))s")
-            requestRecovery("retry after failed rebuild", after: backoff, token: token &+ 1)
+            requestRecovery(.required("retry after failed rebuild"), after: backoff, token: token &+ 1)
         }
     }
 
@@ -518,7 +588,7 @@ final class CaptureController: @unchecked Sendable {
         guard observeWake, wakeObserver == nil else { return }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
-        ) { [weak self] _ in self?.requestRecovery("wake", after: 2.5) }
+        ) { [weak self] _ in self?.requestRecovery(.wake, after: 2.5) }
     }
     private func removeWakeObserver() {
         if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
@@ -530,11 +600,10 @@ final class CaptureController: @unchecked Sendable {
     private func attachHandler(to tap: any CaptureTap, pipe: FIFOWriter, token: Int) {
         tap.onInvalidated = { [weak self] reason in
             guard let self, self.lock.withLock({ self.activeToken == token }) else { return }
-            self.requestRecovery(reason, after: 1.0, token: token)
+            self.requestRecovery(.required(reason), after: 1.0, token: token)
         }
         var conv: FormatConverter?
         var varispeed = Varispeed()
-        var testSignal = SpeakerTestSignal()
         tap.onBuffer = { [weak self] buffer in
             guard let self else { return }
             let began = Self.monoNow()
@@ -550,20 +619,18 @@ final class CaptureController: @unchecked Sendable {
                 varispeed.reset(); rebuilt = true
             }
             if resumedAfterGap { varispeed.reset(); conv?.fadeInNextBuffer() }
-            guard var converted = conv?.convert(buffer, masterGain: gain) else { return }
-            var sourceHasAudio = !(conv?.outputWasSilent ?? true)
+            guard let converted = conv?.convert(buffer, masterGain: gain) else { return }
+            let sourceHasAudio = !(conv?.outputWasSilent ?? true)
 
-            guard let (rawRatio, speakerTest, probeActive) = self.lock.withLock({ () -> (Double, SpeakerTestSignal.Output?, Bool)? in
+            guard let rawRatio = self.lock.withLock({ () -> Double? in
                 guard self._isRunning, self.activeToken == token else { return nil }
                 let dtBuf = min(max(Double(buffer.frameLength) / max(buffer.format.sampleRate, 1), 0), 0.25)
                 let step = Self.driftSlewPerSec * dtBuf
                 if self.appliedRatio < self.targetRatio { self.appliedRatio = min(self.appliedRatio + step, self.targetRatio) }
                 else if self.appliedRatio > self.targetRatio { self.appliedRatio = max(self.appliedRatio - step, self.targetRatio) }
-                return (self.appliedRatio, self.speakerTest, self.syncProbe != nil)
+                return self.appliedRatio
             }) else { return }
 
-            if probeActive { sourceHasAudio = true }
-            if let speakerTest { testSignal.write(speakerTest, into: &converted); sourceHasAudio = true }
             let ratio = abs(rawRatio - 1.0) < Self.driftDeadzone ? 1.0 : rawRatio
             var data = varispeed.process(converted, ratio: ratio)
             guard !data.isEmpty else { return }
@@ -575,6 +642,7 @@ final class CaptureController: @unchecked Sendable {
                 let finishedAt = Self.monoNow()
                 guard finishedAt - began <= 0.25 else { self.metrics.staleConversions += 1; return }
                 self.lastBufferMono = finishedAt; self.publishedBuffers &+= 1; self.lastPublicationMono = finishedAt
+                if sourceHasAudio { self.lastAudibleTapMono = finishedAt }
                 self.stallAttempts = 0; self.bytesWritten += data.count; self.lastRatio = ratio
                 self.metrics.corrByteSum += (ratio - 1.0) * Double(data.count)
                 self.metrics.corrByteTot += Double(data.count)
@@ -590,7 +658,7 @@ final class CaptureController: @unchecked Sendable {
                     self.metrics.outputSquaresAcc += conv.outputMeanSquare * Double(c)
                 }
                 if rebuilt { self.metrics.convRebuilds += 1; self.metrics.converterInputRate = buffer.format.sampleRate }
-                if self.syncProbe != nil { self.writeSyncProbeLocked(into: &data) }
+                self.renderDiagnosticLocked(into: &data)
                 pipe.write(data, generation: token)
                 if let flipped = self.recordSourceSilenceLocked(hasAudio: sourceHasAudio,
                         seconds: Double(data.count) / Double(Self.bytesPerSecond), fromTap: true) {
@@ -751,7 +819,7 @@ final class CaptureController: @unchecked Sendable {
                 if fill > 0 {
                     self.bytesWritten += fill; self.metrics.silenceBytesAcc += fill
                     var zeros = Data(count: fill)
-                    if self.syncProbe != nil { self.writeSyncProbeLocked(into: &zeros) }
+                    self.renderDiagnosticLocked(into: &zeros)
                     f.write(zeros)
                     let token = self.activeToken
                     if let flipped = self.recordSourceSilenceLocked(hasAudio: false, seconds: Double(fill) / Double(Self.bytesPerSecond), fromTap: false) {
@@ -764,14 +832,14 @@ final class CaptureController: @unchecked Sendable {
                 }
                 var stall: String?
                 let silentFor = self.callbackExpectationLocked(now: now).secondsMissingExpectedBuffer
-                if self.tap != nil, !self.recoveryScheduled, self.stallAttempts < 2,
-                   silentFor > self.stallRebuildAfter * pow(2.0, Double(self.stallAttempts)) {
+                if self.tap != nil, self.pendingRecovery == nil, self.stallAttempts < 2,
+                   silentFor > self.stallGraceLocked {
                     stall = String(format: "no tap callbacks for %.0fs", silentFor)
                 }
                 return (self.sourceActive == nil || (now - self.lastBufferMono) >= 0.8, stall)
             }
             if shouldPoll { self.sampleSourceActivity(session: session) }
-            if let stallReason { self.requestRecovery(stallReason, after: 0, session: session) }
+            if let stallReason { self.requestRecovery(.stall(stallReason), after: 0, session: session) }
         }
         t.resume(); silenceTimer = t
     }

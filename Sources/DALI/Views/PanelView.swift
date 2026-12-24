@@ -7,21 +7,14 @@ import AppKit
 
 struct PanelView: View {
     @Environment(DALIStore.self) private var store
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GlassGroup {
             VStack(spacing: 0) {
-                header.frame(height: PanelMetrics.headerHeight).padding(.bottom, Space.m)
-                Button { store.bigButtonTapped() } label: {
-                    Text(store.primaryVerb).contentTransition(.opacity)
-                        .animation(Motion.swap, value: store.primaryVerb)
-                }
-                .buttonStyle(PrimaryButtonStyle())
-                .overlay { if store.phase == .starting && !reduceMotion { ConnectingSheen().transition(.opacity) } }
-                .animation(Motion.swap, value: store.phase == .starting)
-                .disabled(store.isError)
-                .padding(.bottom, Space.m)
+                PanelHeader().frame(height: PanelMetrics.headerHeight).padding(.bottom, Space.m)
+                    .contentShape(Rectangle())
+                    .gesture(WindowDragGesture())
+                RoomButton().padding(.bottom, Space.m)
 
                 Group {
                     if let message = store.errorMessage ?? Self.previewError { ErrorCard(message: message).transition(.opacity) }
@@ -48,27 +41,58 @@ struct PanelView: View {
     private static var previewError: String? {
         DALIStore.isPreview ? ProcessInfo.processInfo.environment["DALI_PREVIEW_ERROR"] : nil
     }
+}
 
-    private var header: some View {
+/// Wordmark and room status. Shared by the window and the menu bar panel.
+struct PanelHeader: View {
+    @Environment(DALIStore.self) private var store
+
+    var body: some View {
         HStack(alignment: .center) {
-            Text("DALI").font(.wordmark(22)).foregroundStyle(Color.paper)
+            Text("DALI").font(.wordmark(22)).tracking(0.35).foregroundStyle(Color.paper)
             Spacer()
             HStack(spacing: 6) {
                 StatusDot(tone: store.statusTone, pulsing: store.statusPulsing)
                 Text(store.statusText)
-                    .font(.caption).foregroundStyle(Color.paper62)
+                    .font(.captionMedium)
+                    .foregroundStyle(store.statusTone == .trouble ? Color.amber : Color.paper.opacity(0.74))
+                    .lineLimit(1)
                     .contentTransition(.opacity)
                     .animation(Motion.swap, value: store.statusText)
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Status: \(store.statusText)")
         }
-        .contentShape(Rectangle())
-        .gesture(WindowDragGesture())
     }
 }
 
-private struct RoomBackdrop: View {
+/// The one big button. Shared by the window and the menu bar panel.
+struct RoomButton: View {
+    @Environment(DALIStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            if store.isError { store.retryAfterError() }
+            else { store.bigButtonTapped() }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: store.primarySymbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text(store.primaryVerb)
+            }
+            .contentTransition(.opacity)
+            .animation(Motion.respecting(reduceMotion, Motion.swap), value: store.primaryVerb)
+        }
+        .buttonStyle(PrimaryButtonStyle())
+        .overlay { if store.phase == .starting && !reduceMotion { ConnectingSheen().transition(.opacity) } }
+        .animation(Motion.swap, value: store.phase == .starting)
+        .accessibilityLabel(store.primaryVerb)
+    }
+}
+
+struct RoomBackdrop: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -94,19 +118,42 @@ private struct RoomBackdrop: View {
 struct PanelFooter: View {
     @Environment(DALIStore.self) private var store
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
+    var inMenuBar = false
 
     var body: some View {
         HStack(spacing: Space.xs) {
-            if store.mode == .mirror { SourcePicker() }
+            if store.mode == .mirror { SourcePicker().layoutPriority(1) }
             Spacer(minLength: 0)
-            DelayLabel()
+            if store.videoInSync { DelayLabel().transition(.opacity) }
             if store.hasRoomPlan { ExtrasButton() }
-            Button { openSettings() } label: {
-                Image(systemName: "gearshape").symbolRenderingMode(.hierarchical)
-                    .font(.system(size: 13, weight: .regular))
+            if inMenuBar {
+                Menu {
+                    Button("Open DALI") {
+                        openWindow(id: "main")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    Button("Settings…") {
+                        openSettings()
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    Divider()
+                    Button("Quit DALI") { NSApp.terminate(nil) }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.paper.opacity(0.82))
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .help("DALI options").accessibilityLabel("DALI options")
+            } else {
+                Button { openSettings() } label: {
+                    Image(systemName: "gearshape").symbolRenderingMode(.hierarchical)
+                        .font(.system(size: 13, weight: .regular))
+                }
+                .buttonStyle(IconButtonStyle(glass: false))
+                .help("Settings").accessibilityLabel("Settings")
             }
-            .buttonStyle(IconButtonStyle(glass: false))
-            .help("Settings").accessibilityLabel("Settings")
         }
         .padding(.horizontal, 6)
         .frame(height: PanelMetrics.footerHeight)
@@ -134,14 +181,14 @@ struct SourcePicker: View {
         } label: {
             HStack(spacing: 5) {
                 Text(store.source.label).font(.body13).lineLimit(1).truncationMode(.tail)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .medium))
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .medium)).accessibilityHidden(true)
             }
-            .foregroundStyle(hovering ? Color.paper : Color.paper62)
-            .padding(.horizontal, 10).frame(height: 28)
+            .foregroundStyle(Color.paper.opacity(hovering ? 1 : 0.78))
+            .padding(.horizontal, 8).frame(height: 28)
             .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .help("Choose all audio or one app").accessibilityLabel("Audio source")
+        .help("Audio source: \(store.source.label)").accessibilityLabel("Audio source").accessibilityValue(store.source.label)
         .onHover { over in hovering = over; if over { refreshApps() } }
         .animation(Motion.fade, value: hovering)
         .onAppear { refreshApps() }
@@ -156,29 +203,19 @@ struct SourcePicker: View {
     }
 }
 
+/// A quiet status, not a control: it only says the picture is being held
+/// back to match the speakers. The explanation lives in its tooltip.
 struct DelayLabel: View {
     @Environment(DALIStore.self) private var store
-    @State private var showing = false
-    @State private var hovering = false
 
     var body: some View {
-        let synced = store.videoInSync
-        Button { showing.toggle() } label: {
-            Text("Video in sync")
-                .font(.caption).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(Color.accentBlue.opacity(hovering || showing ? 0.95 : 0.7))
-                .padding(.horizontal, 6).frame(height: 28)
-                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        }
-        .opacity(synced ? 1 : 0).allowsHitTesting(synced).accessibilityHidden(!synced)
-        .buttonStyle(.plain).onHover { hovering = $0 }
-        .animation(Motion.fade, value: hovering).animation(Motion.fade, value: synced)
-        .help("About video sync")
-        .popover(isPresented: $showing, arrowEdge: .bottom) {
-            Text("The browser companion delays the picture to match the speakers.")
-                .font(.body13).foregroundStyle(Color.paper62)
-                .fixedSize(horizontal: false, vertical: true).padding(Space.m).frame(width: 248)
-        }
+        Image(systemName: "play.rectangle.on.rectangle")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Color.bloomHighlight)
+            .frame(width: 24, height: 28)
+            .accessibilityLabel("Video delay active")
+            .accessibilityValue(store.roomDelayLabel)
+            .help("The browser is delaying video by \(store.roomDelayLabel) to match the room.")
     }
 }
 
@@ -187,32 +224,55 @@ struct ExtrasButton: View {
     @State private var showing = false
 
     var body: some View {
-        let extras = store.extras
-        let enabledCount = extras.filter(\.enabled).count
+        let count = store.enabledExtras.count
         Button { showing.toggle() } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "plus").symbolRenderingMode(.hierarchical).font(.system(size: 13))
-                if enabledCount > 0 { Text("\(enabledCount)").font(.caption.monospacedDigit()) }
+            HStack(spacing: 4) {
+                Image(systemName: count > 0 ? "hifispeaker.2.fill" : "hifispeaker.2")
+                    .font(.system(size: 12, weight: .medium)).contentTransition(.symbolEffect(.replace))
+                if count > 0 { Text("\(count)").font(.captionMedium.monospacedDigit()).transition(.opacity) }
             }
+            .foregroundStyle(count > 0 ? Color.bloomHighlight : Color.paper.opacity(0.8))
+            .animation(Motion.fade, value: count)
         }
         .buttonStyle(IconButtonStyle(glass: false))
-        .help("More speakers").accessibilityLabel("More speakers")
+        .help("Other rooms").accessibilityLabel("Other rooms").accessibilityValue(count > 0 ? "\(count) playing" : "None playing")
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            ScrollView {
-                VStack(spacing: Space.l) {
-                    if extras.isEmpty {
-                        Text("No other speakers found. Check their power and Wi-Fi.").font(.caption).foregroundStyle(Color.paper62)
-                    }
-                    ForEach(extras) { SpeakerControlRow(speaker: $0) }
-                    if let message = store.discoveryMessage { Text(message).font(.caption).foregroundStyle(Color.paper62) }
-                    Button("Look again") { Task { await store.refreshSpeakers() } }
-                        .buttonStyle(SecondaryButtonStyle(accent: true)).disabled(store.isDiscovering)
-                }
-                .padding(Space.l)
-            }
-            .scrollIndicators(.never).frame(width: 300).frame(maxHeight: 280)
-            .task { await store.refreshSpeakers() }
+            ExtrasList().task { await store.refreshSpeakers() }
         }
+    }
+}
+
+/// Every speaker outside the front and back pairs. Found ones first in a steady
+/// order, so a row never jumps away under the pointer when it is switched.
+struct ExtrasList: View {
+    @Environment(DALIStore.self) private var store
+
+    var body: some View {
+        let found = store.extras.filter(\.available), missing = store.extras.filter { !$0.available }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Other rooms").font(.emphasis).foregroundStyle(Color.paper)
+                Spacer()
+                Button { Task { await store.refreshSpeakers() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(IconButtonStyle(glass: false)).disabled(store.isDiscovering)
+                    .help("Look for speakers again").accessibilityLabel("Refresh speakers")
+            }
+            .padding(.horizontal, Space.l).padding(.top, Space.m).padding(.bottom, Space.xs)
+            ScrollView {
+                VStack(spacing: Space.xs) {
+                    if store.extras.isEmpty {
+                        Text("No other speakers found. Check their power and Wi-Fi.").font(.caption).foregroundStyle(Color.paper62)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(found) { ExtraRow(speaker: $0) }
+                    ForEach(missing) { ExtraRow(speaker: $0) }
+                    if let message = store.discoveryMessage { Text(message).font(.caption).foregroundStyle(Color.paper62) }
+                }
+                .padding(.horizontal, Space.l).padding(.top, Space.s).padding(.bottom, Space.l)
+            }
+            .scrollIndicators(.never)
+        }
+        .frame(width: 300).frame(maxHeight: 340)
     }
 }
 
@@ -305,7 +365,7 @@ private struct VisibleTask<ID: Equatable>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(WindowVisibilityReader(isVisible: $visible))
+            .background(WindowVisibilityReader(isVisible: $visible).frame(width: 0, height: 0))
             .task(id: Key(id: id, visible: visible)) { if visible { await action() } }
     }
 }
@@ -319,9 +379,18 @@ extension DALIStore {
     var primaryVerb: String {
         switch phase {
         case .idle: mode == .player ? "Play to room" : "Play everywhere"
-        case .starting: "Connecting…"
+        case .starting: "Cancel"
         case .streaming: mode == .player ? (isPlaying ? "Pause" : "Resume") : "Stop"
-        case .error: "Fix the issue below"
+        case .error: "Try again"
+        }
+    }
+
+    var primarySymbol: String {
+        switch phase {
+        case .idle: "play.fill"
+        case .starting: "xmark"
+        case .streaming: playerMode ? (isPlaying ? "pause.fill" : "play.fill") : "stop.fill"
+        case .error: "arrow.clockwise"
         }
     }
 
@@ -330,17 +399,32 @@ extension DALIStore {
         case .idle: "Ready"
         case .starting: "Connecting"
         case .live: "Live"
+        case .paused: "Paused"
         case .muted: "Muted"
-        case .catchingUp: "Catching up"
-        case .speakerOut: "Speaker out"
-        case .error: "Needs you"
+        case .catchingUp:
+            // Only another room is still joining: the pairs already play, so say what is happening.
+            joiningRooms.map { $0.count == 1 ? "Adding \($0[0].shortName)" : "Adding rooms" } ?? "Catching up"
+        case .speakerOut:
+            switch unreachable.map(\.kind) {
+            case [.front]: front?.available == false ? "Front offline" : "Front reconnecting"
+            case [.back]: back?.available == false ? "Back offline" : "Back reconnecting"
+            case [.extra]: "\(unreachable[0].shortName) \(unreachable[0].available ? "reconnecting" : "offline")"
+            default: "Speakers unavailable"
+            }
+        case .error: ptpDegraded && phase == .streaming ? "Sync limited" : "Needs attention"
         }
+    }
+
+    private var unreachable: [RoomSpeaker] { speakers.filter { $0.enabled && (!$0.available || $0.health == .trouble) } }
+    private var joiningRooms: [RoomSpeaker]? {
+        let joining = speakers.filter { $0.enabled && $0.health != .live }
+        return joining.isEmpty || joining.contains { $0.kind != .extra } ? nil : joining
     }
 
     var statusTone: StatusDot.Tone {
         switch roomChrome {
         case .live, .catchingUp, .starting: .live
-        case .idle, .muted: .idle
+        case .idle, .paused, .muted: .idle
         case .speakerOut, .error: .trouble
         }
     }
@@ -356,23 +440,28 @@ extension DALIStore {
         return ms >= 1000 ? String(format: "%.1f s", Double(ms) / 1000) : "\(ms) ms"
     }
 
-    var videoInSync: Bool { phase == .streaming && (browserExtensionVersion != nil || nowPlaying.anyHeld) }
+    var videoInSync: Bool {
+        phase == .streaming && !playerMode && audibleNowPlaying.contains(where: \.held)
+    }
     var hasRoomPlan: Bool { front != nil || back != nil }
     var enabledExtras: [RoomSpeaker] { extras.filter(\.enabled) }
 
     var audibleNowPlaying: [NowItem] {
+        guard phase == .streaming else { return [] }
         let all = nowPlaying.items
         if case .app(_, let name) = source { return all.filter { name.localizedCaseInsensitiveContains($0.app) } }
         return all
     }
 
     func isLit(_ speaker: RoomSpeaker?) -> Bool {
-        guard let speaker, speaker.enabled, phase == .streaming else { return false }
+        guard let speaker, speaker.enabled, speaker.available, phase == .streaming else { return false }
         return speaker.health == .live || speaker.health == .connecting
     }
 
     func tone(for speaker: RoomSpeaker) -> StatusDot.Tone {
-        guard speaker.enabled, phase.isOn else { return .idle }
+        guard speaker.enabled else { return .idle }
+        guard speaker.available else { return .trouble }
+        guard phase.isOn else { return .idle }
         switch speaker.health {
         case .live, .connecting: return .live
         case .trouble: return .trouble

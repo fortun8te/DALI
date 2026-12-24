@@ -190,6 +190,10 @@ public struct BeamAPI: Sendable {
         try await putJSON("/api/outputs/\(outputID)", ["rear_direct": on])
     }
 
+    public func setTestCircle(_ on: Bool, outputID: String) async throws {
+        try await putJSON("/api/outputs/\(outputID)", ["test_circle": on])
+    }
+
     public func setMasterVolume(_ volume: Int) async throws {
         _ = try await request("PUT", "/api/player/volume?volume=\(max(0, min(100, volume)))", coalesceKey: "volume:master")
     }
@@ -202,8 +206,8 @@ public struct BeamAPI: Sendable {
         return try JSONDecoder().decode(Wrapper.self, from: data).tracks.items.first { $0.title == name }?.uri
     }
 
-    public func playPipe(uri: String) async throws {
-        let epoch = sessionEpoch
+    public func playPipe(uri: String, expectedEpoch: UInt64? = nil) async throws {
+        let epoch = expectedEpoch ?? sessionEpoch
         _ = try await request("POST", "/api/queue/items/add?uris=\(uri)&clear=true", epoch: epoch)
         _ = try await request("PUT", "/api/player/play", epoch: epoch)
     }

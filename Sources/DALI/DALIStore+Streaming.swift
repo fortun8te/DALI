@@ -84,7 +84,10 @@ extension DALIStore {
                                  playing: busy ? nil : ps.map { $0.state == "play" }) {
             let queued = String(format: "%.2f", Double(f.pending) / LatencyBacklogMonitor.bytesPerSecond)
             dlog("room stuck behind the Mac: \(queued)s queued behind a full engine buffer -> replaying the pipe")
-            Task { [weak self] in await self?.resumePlaybackOnce(reason: "latency backlog") }
+            Task { [weak self] in
+                guard let self, self.streamIsCurrent(generation) else { return }
+                await self.resumePlaybackOnce(reason: "latency backlog")
+            }
         }
         let flags = [sample.dropped > 0 ? "DROP" : nil,
                      sample.discontinuity ? "CAPTURE_RESET" : nil,
@@ -95,20 +98,23 @@ extension DALIStore {
         if flags != lastFlightFlags {
             lastFlightFlags = flags
         }
+        let macMaster = roomMaster.map { String(format: "%.4f", $0) } ?? "independent"
+        let muteSource = roomMaster == 0 ? "mac" : roomMutedByCut && !isTestSoundPlaying ? "cut" : "none"
         let links = speakers.filter(\.enabled).map {
-            "\($0.name)[\($0.health) ref=\(effectiveVolume($0))]"
+            let accepted = volumeController.applied[$0.id].map(String.init) ?? "unknown"
+            return "\($0.name)[\($0.health) ref=\(effectiveVolume($0)) accepted=\(accepted)]"
         }.joined(separator: " ")
         let fill = result.fill.map { String(format: "%.3f", $0) } ?? "unknown"
-        Self.flog("v2 fill_estimate=\(fill)s hold=\(result.hold) refill=\(refill.label) ratio=\(result.ratio) gain=\(captureMasterGain) source_dbfs=\(f.signalSamples > 0 ? String(format: "%.1f", f.sourceRMSDBFS) : "unknown") output_dbfs=\(f.signalSamples > 0 ? String(format: "%.1f", f.outputRMSDBFS) : "unknown") signal_samples=\(f.signalSamples) pending=\(f.pending) dropped=\(f.dropped) maxgap=\(Int(f.maxGapMs))ms api=\(queryMs)ms \(links) \(flags)")
+        Self.flog("v2 fill_estimate=\(fill)s hold=\(result.hold) refill=\(refill.label) ratio=\(result.ratio) gain=\(captureMasterGain) master=\(macMaster) mute=\(muteSource) source_dbfs=\(f.signalSamples > 0 ? String(format: "%.1f", f.sourceRMSDBFS) : "unknown") output_dbfs=\(f.signalSamples > 0 ? String(format: "%.1f", f.outputRMSDBFS) : "unknown") signal_samples=\(f.signalSamples) pending=\(f.pending) dropped=\(f.dropped) maxgap=\(Int(f.maxGapMs))ms api=\(queryMs)ms \(links) \(flags)")
         applyRoomDelay()
         syncBeacon.publish(streaming: true, delaySeconds: roomDelaySec)
         checkPacketLoss()
     }
 
     func applyRoomDelay() {
-        let decoderSec = engineRearDirect == true ? 0 : 512.0 / 44100.0
-        let next = RoomDelayPolicy.seconds(startBufferMs: config.startBufferMs,
-                                           trimMs: delayTrimMs) + decoderSec
+        // The engine makes up for its Surround analysis window itself, so the
+        // delay is the same with Surround on or off.
+        let next = RoomDelayPolicy.seconds(startBufferMs: config.startBufferMs, trimMs: delayTrimMs)
         guard next != roomDelaySec else { return }
         roomDelaySec = next
         if phase == .streaming { syncBeacon.publish(streaming: true, delaySeconds: next) }
@@ -118,20 +124,30 @@ extension DALIStore {
 
     func startLevelLoop() {
         levelTask?.cancel()
+        let generation = streamGeneration
         levelTask = Task {
             var tick = 0
-            while !Task.isCancelled && phase == .streaming {
+            var lastSample: Date?
+            var audibleAt = Date()
+            while streamIsCurrent(generation) {
                 tick += 1
+                guard visualsVisible else {
+                    if lastSample != nil { levelDelayLine.clear(); lastSample = nil }
+                    reviewCutCredibility()
+                    logCaptureStats()
+                    try? await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
                 let now = Date()
                 let r = capture.readLevels()
-                if let capturedAt = r.at {
+                if let capturedAt = r.at, capturedAt != lastSample {
+                    lastSample = capturedAt
                     levelDelayLine.append(RoomLevelSample(at: capturedAt, level: r.level,
                                                            bass: r.bass, treble: r.treble, mid: r.mid,
                                                            spectrum: r.spectrum, beats: r.beats, beatAt: r.beatAt))
                 }
                 let newest = levelDelayLine.latestDue(at: now, delay: max(0, roomDelaySec - Self.visualLeadSec))
-                let visible = roomCanvasVisible
-                if let s = newest, visible, ContinuousClock.now >= audioFirstUntil || tick.isMultiple(of: 6) {
+                if let s = newest, ContinuousClock.now >= audioFirstUntil || tick.isMultiple(of: 3) {
                     if audioLevel != s.level { audioLevel = s.level }
                     if bassLevel != s.bass { bassLevel = s.bass }
                     if trebleLevel != s.treble { trebleLevel = s.treble }
@@ -142,10 +158,17 @@ extension DALIStore {
                         beatCount = s.beats
                     }
                 }
-                if !visible || tick.isMultiple(of: 4) { reviewCutCredibility() }
+                if audioLevel > 0.02 || (spectrum.max() ?? 0) > 0.02 { audibleAt = now }
+                let quiet = now.timeIntervalSince(audibleAt) > 2
+                if roomIsQuiet != quiet { roomIsQuiet = quiet }
+                if tick.isMultiple(of: 2) { reviewCutCredibility() }
                 logCaptureStats()
-                try? await Task.sleep(nanoseconds: visible ? 16_000_000 : 100_000_000)
+                // The room plays most of a second behind, so a slower look
+                // through silence still catches the first note in time.
+                try? await Task.sleep(for: .milliseconds(quiet ? 100 : 32))
             }
+            guard generation == streamGeneration || phase != .streaming else { return }
+            roomIsQuiet = false
             audioLevel = 0
             bassLevel = 0
             trebleLevel = 0
@@ -239,7 +262,7 @@ extension DALIStore {
         guard phase == .streaming, streamGeneration == expectedGeneration else { return }
         dlog("capture recovery gave up: \(reason)")
         stopStream()
-        phase = .error("Mac audio capture stopped. Press Play to retry.")
+        phase = .error("Mac audio capture stopped.")
     }
 
 
@@ -441,6 +464,7 @@ extension DALIStore {
                 markHealth(of: result.plan.ids, .live)
                 markHealth(of: Array(result.missing), .trouble)
                 if !result.missing.isEmpty {
+                    dlog("room started with \(result.missing.count) speaker(s) waiting to reconnect")
                 }
                 resetOffsetCache()
                 enforceZeroOffsets(force: true)
@@ -453,7 +477,7 @@ extension DALIStore {
                 guard gen == streamGeneration else { return }
                 noteStartFailure(error, after: requestedAt, reason: reason)
                 markHealth(of: sessionSpeakers().map(\.id), .off)
-                phase = .error("DALI needs permission to capture your Mac's audio. (\(error.stage))")
+                phase = .error(Self.captureFailureMessage(stage: error.stage, status: error.status))
             } catch {
                 guard gen == streamGeneration else { return }
                 noteStartFailure(error, after: requestedAt, reason: reason)
@@ -461,6 +485,19 @@ extension DALIStore {
                 phase = .error("Could not start the stream.\n\(error.localizedDescription)")
             }
         }
+    }
+
+    static func captureFailureMessage(stage: String, status: OSStatus) -> String {
+        if stage == "create tap" || status == kAudioDevicePermissionsError {
+            return "Couldn’t capture Mac audio. Check DALI’s System Audio Recording permission."
+        }
+        if stage.hasPrefix("translate pid") || stage == "own process not an audio client" {
+            return "The selected app isn’t sending audio. Start it or choose All audio."
+        }
+        if stage == "unsupported tap format" || stage == "read tap format" {
+            return "DALI couldn’t read this audio format. Check the Mac’s sound output."
+        }
+        return "The audio device didn’t start. Check the Mac’s sound output and try again."
     }
 
     func noteStartFailure(_ error: Error, after requestedAt: Date, reason: String) {
@@ -560,7 +597,8 @@ extension DALIStore {
             switch phase {
             case .idle:      shuffleAll()
             case .streaming: togglePlayPause()
-            case .starting, .error: break
+            case .starting: stopPlayback()
+            case .error: break
             }
         }
     }
@@ -769,7 +807,7 @@ extension DALIStore {
         let now = Date()
         respawnTimes = respawnTimes.filter { now.timeIntervalSince($0) < 600 }
         guard respawnTimes.count < 4 else {
-            abortWithError("The audio engine keeps freezing. Press Play to retry.",
+            abortWithError("The audio engine keeps freezing.",
                            event: "engine_respawn_gave_up")
             return
         }
@@ -1091,28 +1129,40 @@ extension DALIStore {
         let generation = streamGeneration
         networkSettleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard let self, !Task.isCancelled, self.pathSatisfied,
-                  self.streamIsCurrent(generation) else { return }
-            let ids = self.sessionSpeakers().map(\.id)
-            guard let st = try? await self.api.playerState() else {
-                if self.streamIsCurrent(generation) {
-                    self.dlog("network settled; engine API not answering -> leaving it to the health loop")
-                }
-                return
-            }
-            let playing = st.state == "play"
-            let missing = await self.awaitOutputsReady(ids: Set(ids), timeoutMs: 2_000)
-            guard self.streamIsCurrent(generation) else { return }
-            if playing, missing.isEmpty {
-                self.dlog("network settled; session intact, no resume needed")
-                return
-            }
-            self.dlog("network settled; session broken -> re-discovering and resuming")
-            await self.refreshSpeakers()
-            guard self.streamIsCurrent(generation) else { return }
-            self.resetDriftAnchors()
+            guard let self else { return }
+            let api = self.api
+            guard await self.needsNetworkReplay(generation: generation,
+                readOutputs: { try await api.outputs() },
+                readPlayer: { try await api.playerState().state },
+                settle: { try? await Task.sleep(for: .seconds(2)) }) else { return }
+            self.dlog("network settled; confirmed room outage, resuming")
             await self.resumePlaybackOnce(reason: "network restored")
         }
+    }
+
+    /// Full replay mutes every output and discards buffered audio. If even one
+    /// wanted pair is playing, the health loop can repair its missing peer.
+    func needsNetworkReplay(generation: Int, readOutputs: () async throws -> [Output],
+                            readPlayer: () async throws -> String, settle: () async -> Void) async -> Bool {
+        let command = playerCommandGeneration
+        let recovery = lastRecoveryActivityAt
+        func current() -> Bool {
+            streamIsCurrent(generation) && pathSatisfied && !resumeInFlight && speakerRecoveryInFlight.isEmpty
+                && command == playerCommandGeneration && (!playerMode || isPlaying)
+                && recovery == lastRecoveryActivityAt && Date() >= resumeCooldownUntil
+        }
+        for sample in 0...1 {
+            if sample == 1 { await settle() }
+            guard current(), let outputs = try? await readOutputs(), current() else { return false }
+            applyDiscoveredSpeakers(outputs)
+            // The health loop may publish newer readiness while this query is in flight.
+            guard let state = try? await readPlayer(), current() else { return false }
+            let wanted = speakers.filter { $0.enabled && $0.available }
+            guard !wanted.isEmpty else { return false }
+            if state == "play", wanted.contains(where: { readyOutputIDs.contains($0.id) }) { return false }
+            if playerMode && state == "pause" { return false }
+        }
+        return true
     }
 
     func awaitNetwork(timeoutMs: Int = 15_000) async {

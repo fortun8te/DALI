@@ -53,6 +53,8 @@ public struct OwnToneConfig: Sendable {
     }
 
     public var rendered: String {
+        // A fast scan still opens directories. Skip the protected Apple
+        // Music package itself before OwnTone opens it inside a transaction.
         let skipInitialScan = FileManager.default.fileExists(atPath: dbFile.path)
         return """
         general {
@@ -71,7 +73,7 @@ public struct OwnToneConfig: Sendable {
             name = "Beam"
             port = \(port)
             directories = { \(Self.quoted(mediaDir.path)), \(Self.quoted(musicDir.path)) }
-            filepath_ignore = { "\\\\.musiclibrary/" }
+            filepath_ignore = { "[.]musiclibrary$", "[.]musiclibrary/" }
             pipe_autostart = true
             filescan_disable = \(skipInitialScan ? "true" : "false")
             pipe_sample_rate = 44100
@@ -127,7 +129,8 @@ public actor EngineSupervisor {
     public private(set) var ptpAvailable = true
     public private(set) var state: State = .stopped
     public var onStateChange: (@Sendable (State) -> Void)?
-    public var resumePlaybackOnRestart = false
+    public private(set) var resumePlaybackOnRestart = false
+    private var resumeRevision = 0
 
     private var process: Process?
     private var deathTimes: [Date] = []
@@ -160,7 +163,11 @@ public actor EngineSupervisor {
     }
 
     public func updateConfig(_ c: OwnToneConfig) { config = c }
-    public func setResumePlayback(_ on: Bool) { resumePlaybackOnRestart = on }
+    public func setResumePlayback(_ on: Bool) {
+        guard resumePlaybackOnRestart != on else { return }
+        resumeRevision &+= 1
+        resumePlaybackOnRestart = on
+    }
     public func setStateHandler(_ handler: @escaping @Sendable (State) -> Void) { onStateChange = handler }
 
     private func transition(_ new: State) { state = new; onStateChange?(new) }
@@ -526,6 +533,7 @@ public actor EngineSupervisor {
         }
         let wasForced = kind == .respawn
         let epoch = stopEpoch
+        let intent = resumeRevision
         var backoff: UInt64 = 300_000_000
         if !wasForced {
             if signaled || status != 0 { databaseNeedsCheck = true }
@@ -558,11 +566,22 @@ public actor EngineSupervisor {
         try? await Task.sleep(nanoseconds: backoff)
         guard !intentionalStop, epoch == stopEpoch, generation == engineGeneration, process == nil else { return }
         try? await start()
-        guard state == .running, resumePlaybackOnRestart, !wasForced else { return }
+        guard !wasForced else { return }
+        let replacement = engineGeneration
+        let apiEpoch = api.sessionEpoch
+        // A stop or a new room may share the same running engine. Discovery
+        // belongs only to the session that requested this automatic replay.
+        func mayReplay() -> Bool {
+            !Task.isCancelled && state == .running && epoch == stopEpoch && !intentionalStop
+                && resumePlaybackOnRestart && resumeRevision == intent
+                && replacement == engineGeneration && api.sessionEpoch == apiEpoch
+        }
         for attempt in 0..<3 {
-            guard state == .running, epoch == stopEpoch else { return }
-            if let uri = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil {
-                try? await api.playPipe(uri: uri)
+            guard mayReplay() else { return }
+            let uri = try? await api.pipeTrackURI(named: "beam.pipe")
+            guard mayReplay() else { return }
+            if let uri {
+                try? await api.playPipe(uri: uri, expectedEpoch: apiEpoch)
                 return
             }
             if attempt < 2 { try? await Task.sleep(nanoseconds: 1_000_000_000) }

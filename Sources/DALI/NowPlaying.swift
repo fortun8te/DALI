@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import ImageIO
 import Observation
 
 struct NowItem: Equatable, Identifiable {
@@ -19,7 +20,7 @@ struct NowItem: Equatable, Identifiable {
 final class NowPlayingMonitor {
     static let shared = NowPlayingMonitor()
 
-    private static let maxArtBytes = 4 * 1024 * 1024
+    private nonisolated static let maxArtBytes = 4 * 1024 * 1024
     private static let browserTTL: TimeInterval = 12
     private static let scriptable = [
         (bundleID: "com.spotify.client", app: "Spotify", source: "Spotify"),
@@ -32,10 +33,31 @@ final class NowPlayingMonitor {
     var defersBackgroundWork = false
 
     @ObservationIgnored private var browserAt: Date = .distantPast
-    @ObservationIgnored private var artInFlight = Set<URL>()
-    @ObservationIgnored private var artFailed = Set<URL>()
-    private var pollTask: Task<Void, Never>?
-    private var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var artInFlight: [URL: Task<Void, Never>] = [:]
+    @ObservationIgnored private var artOrder: [URL] = []
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var playerRevision = 0
+    /// The poll's current wait. Spotify and Music announce every track and
+    /// play/pause change; the announcement cuts the wait short, so the row
+    /// updates at once without asking the players every couple of seconds.
+    @ObservationIgnored private var napTask: Task<Void, Never>?
+    @ObservationIgnored private var playerTokens: [NSObjectProtocol] = []
+    private static let playerChanged = ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo"]
+    private let queryPlayers: (@MainActor () async -> [NowItem])?
+
+    private let fetchArtwork: @Sendable (URL) async -> CGImage?
+
+    init(queryPlayers: (@MainActor () async -> [NowItem])? = nil,
+         fetchArtwork: @escaping @Sendable (URL) async -> CGImage? = NowPlayingMonitor.thumbnail) {
+        self.queryPlayers = queryPlayers
+        self.fetchArtwork = fetchArtwork
+    }
+
+    func playerDidChange() {
+        playerRevision &+= 1
+        napTask?.cancel()
+    }
 
     var items: [NowItem] {
         let fresh = Date().timeIntervalSince(browserAt) < Self.browserTTL ? browser : []
@@ -48,34 +70,71 @@ final class NowPlayingMonitor {
         Date().timeIntervalSince(browserAt) < Self.browserTTL && browser.contains { $0.held }
     }
 
-    func artwork(_ url: URL?) -> NSImage? {
-        guard let url else { return nil }
-        if let img = art[url] { return img }
-        guard !defersBackgroundWork, !artInFlight.contains(url), !artFailed.contains(url) else { return nil }
-        artInFlight.insert(url)
-        Task { [weak self] in
-            let img: NSImage?
-            if url.isFileURL {
-                img = NSImage(contentsOf: url)
-            } else {
-                let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
-                   data.count <= Self.maxArtBytes,
-                   (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true {
-                    img = NSImage(data: data)
-                } else { img = nil }
-            }
-            guard let self else { return }
-            self.artInFlight.remove(url)
-            if let img {
-                if self.art.count > 12 { self.art.removeAll() }
-                self.art[url] = img
-            } else {
-                if self.artFailed.count > 32 { self.artFailed.removeAll() }
-                self.artFailed.insert(url)
+    func artwork(_ url: URL?) -> NSImage? { url.flatMap { art[$0] } }
+
+    /// The window and menu can ask for the same cover. One request serves
+    /// both, and revisiting a cached cover keeps it near the front of the cache.
+    func requestArtwork(_ url: URL?) {
+        guard let url, !defersBackgroundWork else { return }
+        if art[url] != nil {
+            artOrder.removeAll { $0 == url }
+            artOrder.append(url)
+            return
+        }
+        guard artInFlight[url] == nil else { return }
+        artInFlight[url] = Task { [weak self, fetchArtwork] in
+            defer { if !Task.isCancelled { self?.artInFlight[url] = nil } }
+            for attempt in 0...2 {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(attempt == 1 ? 450 : 1600)) }
+                guard !Task.isCancelled, self?.defersBackgroundWork == false else { return }
+                guard let thumbnail = await fetchArtwork(url) else { continue }
+                guard !Task.isCancelled, let self else { return }
+                if self.artOrder.count >= 12 { self.art[self.artOrder.removeFirst()] = nil }
+                self.artOrder.append(url)
+                self.art[url] = NSImage(cgImage: thumbnail, size: .zero)
+                return
             }
         }
-        return nil
+    }
+
+    private func cancelObsoleteArtwork() {
+        guard !artInFlight.isEmpty else { return }
+        let current = Set((browser + apps).compactMap(\.artURL))
+        for url in artInFlight.keys where !current.contains(url) {
+            artInFlight.removeValue(forKey: url)?.cancel()
+        }
+    }
+
+    /// Decode at icon size off the main actor. ImageIO can downsample without
+    /// first allocating a full-size bitmap for a high-resolution album cover.
+    nonisolated static func thumbnail(_ url: URL) async -> CGImage? {
+        let file: URL
+        if url.isFileURL {
+            file = url
+        } else {
+            guard url.scheme == "https" else { return nil }
+            var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 5)
+            req.httpShouldHandleCookies = false
+            guard let (download, response) = try? await URLSession.shared.download(for: req) else { return nil }
+            file = download
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  http.url?.scheme == "https" else {
+                try? FileManager.default.removeItem(at: download)
+                return nil
+            }
+        }
+        defer { if !url.isFileURL { try? FileManager.default.removeItem(at: file) } }
+        guard !Task.isCancelled,
+              let bytes = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              bytes > 0, bytes <= maxArtBytes,
+              let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 96
+        ] as CFDictionary)
     }
 
     func browserReport(json payload: String) {
@@ -94,17 +153,25 @@ final class NowPlayingMonitor {
                                held: (o["k"] as? Int ?? 0) != 0, artURL: art))
         }
         let next = Array(out.prefix(3))
-        if next != browser { browser = next }
         browserAt = Date()
+        if next != browser { browser = next; cancelObsoleteArtwork() }
         armExpiry()
     }
 
     private func armExpiry() {
-        expiryTask?.cancel()
+        // Heartbeats extend the deadline without allocating a new timer per report.
+        guard expiryTask == nil, !browser.isEmpty else { return }
         expiryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64((Self.browserTTL + 0.5) * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            if Date().timeIntervalSince(self.browserAt) >= Self.browserTTL, !self.browser.isEmpty { self.browser = [] }
+            defer { self?.expiryTask = nil }
+            while let at = self?.browserAt, !Task.isCancelled {
+                let left = Self.browserTTL - Date().timeIntervalSince(at)
+                if left <= 0 {
+                    self?.browser = []
+                    self?.cancelObsoleteArtwork()
+                    return
+                }
+                try? await Task.sleep(for: .seconds(min(left, Self.browserTTL)))
+            }
         }
     }
 
@@ -132,6 +199,12 @@ final class NowPlayingMonitor {
     func setActive(_ on: Bool) {
         if on {
             guard pollTask == nil else { return }
+            for name in Self.playerChanged where queryPlayers == nil {
+                playerTokens.append(DistributedNotificationCenter.default().addObserver(
+                    forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.playerDidChange() }
+                    })
+            }
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else { return }
@@ -139,16 +212,31 @@ final class NowPlayingMonitor {
                         try? await Task.sleep(for: .seconds(1))
                         continue
                     }
-                    let found = await Self.askApps()
-                    if !Task.isCancelled, found != self.apps { self.apps = found }
-                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    let revision = self.playerRevision
+                    let found = if let query = self.queryPlayers { await query() } else { await Self.askApps() }
+                    guard !Task.isCancelled else { return }
+                    // Notifications during an in-flight lookup cannot cancel
+                    // a nap that hasn't started. Coalesce them into one reread.
+                    guard revision == self.playerRevision else { continue }
+                    if found != self.apps {
+                        self.apps = found
+                        self.cancelObsoleteArtwork()
+                    }
+                    let nap = Task<Void, Never> { try? await Task.sleep(for: .seconds(8)) }
+                    self.napTask = nap
+                    await withTaskCancellationHandler { await nap.value } onCancel: { nap.cancel() }
+                    if !Task.isCancelled { self.napTask = nil }
                 }
             }
         } else {
             if defersBackgroundWork { defersBackgroundWork = false }
             pollTask?.cancel(); pollTask = nil
+            napTask?.cancel(); napTask = nil
+            playerTokens.forEach(DistributedNotificationCenter.default().removeObserver)
+            playerTokens = []
             if !apps.isEmpty { apps = [] }
-            Self.clearCoverFiles()
+            cancelObsoleteArtwork()
+            if queryPlayers == nil { Self.clearCoverFiles() }
         }
     }
 

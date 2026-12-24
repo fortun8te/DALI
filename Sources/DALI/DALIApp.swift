@@ -47,8 +47,9 @@ struct DALIApp: App {
                 SetupMenuBarPanel()
             }
         } label: {
-            Image(systemName: session.store?.phase.isOn == true ? "hifispeaker.2.fill" : "hifispeaker.2")
+            Image(systemName: session.store?.phase.isOn == true ? "hifispeaker.fill" : "hifispeaker")
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -98,38 +99,6 @@ private struct OnboardingGuide: View {
     @State private var state = OnboardingState(preview: .welcome)
     @Environment(\.dismissWindow) private var dismissWindow
     var body: some View { OnboardingHost(session: session, state: state) { dismissWindow(id: "setup") } }
-}
-
-private struct SetupMenuBarPanel: View {
-    @Environment(\.openWindow) private var openWindow
-    var body: some View {
-        Button("Continue DALI setup") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
-        Divider()
-        Button("Quit DALI") { NSApp.terminate(nil) }
-    }
-}
-
-private struct MenuBarPanel: View {
-    @Environment(DALIStore.self) private var store
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        Text(store.roomChrome.menuLabel)
-            .lineLimit(2)
-        Divider()
-        Button(store.isError ? "Fix the issue in DALI" : store.primaryVerb) {
-            store.bigButtonTapped()
-        }
-        .keyboardShortcut("s", modifiers: [.command, .shift])
-        .disabled(store.isError)
-        if store.isError {
-            Button("Try again") { store.retryAfterError() }
-        }
-        Button("Open DALI") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
-        SettingsLink { Text("Settings…") }.keyboardShortcut(",", modifiers: [.command])
-        Divider()
-        Button("Quit DALI") { NSApp.terminate(nil) }
-    }
 }
 
 /// UI harness only (`DALI_PREVIEW=1`): `DALI_PREVIEW_OPEN=settings|setup`

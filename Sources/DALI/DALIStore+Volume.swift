@@ -14,6 +14,7 @@ extension DALIStore {
         guard let idx = speakers.firstIndex(where: { $0.id == speaker.id }) else { return }
         guard v.isFinite else { return }
         let clamped = min(max(v, 0), 100)
+        guard speakers[idx].relVolume != clamped else { return }
         speakers[idx].relVolume = clamped
         preferences.set(clamped, forKey: "dali.vol.\(speaker.name)")
         scheduleVolumePush()
@@ -131,7 +132,10 @@ extension DALIStore {
 
     static let cutCooldownSec: TimeInterval = 0.6
     static let cutCredibilityMarginSec = 1.0
-    static let cutSilenceConfirmSec = 0.15
+    // A browser cut is only believed after this much continuous digital
+    // silence. Word gaps in speech exceed 150 ms routinely; believing the
+    // cut during one muted the room mid-sentence (speakers "cutting out").
+    static let cutSilenceConfirmSec = 1.0
 
     func resetCutState() {
         cutExpiry?.cancel()
@@ -207,7 +211,7 @@ extension DALIStore {
         }
         guard let armed = cutArmedAt else { return }
         let age = Date().timeIntervalSince(armed)
-        guard age > 0.4 else { return }
+        guard age > 0.1 else { return }
         if !cutOverridden {
             cutOverridden = true
             applyCutMute()
@@ -223,8 +227,9 @@ extension DALIStore {
                 || sessionMembership.contains(name: $0.name, enabled: false, primary: false)
         }.map {
             RoomVolumeSpeaker(id: $0.id, slider: $0.relVolume, gain: $0.gain, enabled: $0.enabled,
-                              curve: $0.levelCurve, trim: $0.balanceTrim, masterCurve: $0.masterCurve)
-        }, ceiling: volumeLimit, systemMaster: roomMaster, muted: roomMutedByCut && speakerTestPair == nil)
+                              curve: $0.levelCurve, trim: $0.balanceTrim, masterCurve: $0.masterCurve,
+                              fade: roomFader?.level(of: $0.kind) ?? 1)
+        }, ceiling: volumeLimit, systemMaster: roomMaster, muted: roomMutedByCut && !isTestSoundPlaying)
     }
 
     var roomMaster: Double? { !playerMode && source == .system ? systemVolume : nil }
@@ -395,6 +400,22 @@ extension DALIStore {
             guard stillWanted() else { return }
             try? await api.setOutputs(ids: sessionSpeakers().map(\.id))
         }
+        // An extra that has never played this session may simply not let us in.
+        // The room-wide write above cannot say which speaker refused, so ask it alone.
+        if fails >= 1, sp.kind == .extra, !readyOutputIDs.contains(sp.id) {
+            do { try await api.setSelected(outputID: sp.id, selected: true) } catch {
+                guard stillWanted() else { return }
+                if let refusal = error as? BeamAPIError, refusal.what.hasSuffix("-> 400"),
+                   let i = speakers.firstIndex(where: { $0.id == sp.id }) {
+                    dlog("\(sp.name) refused the connection; switched off")
+                    refusedRooms.insert(sp.name)
+                    speakers[i].enabled = false
+                    speakers[i].health = .off
+                    preferences.set(false, forKey: "dali.on.\(sp.name)")
+                    return
+                }
+            }
+        }
         guard stillWanted() else { return }
         let missing = await awaitOutputsReady(ids: Set([sp.id]), timeoutMs: 8_000)
         guard stillWanted() else { return }
@@ -440,11 +461,35 @@ extension DALIStore {
 
     func cancelVolumePush() {
         volumePushTask?.cancel(); volumePushTask = nil
+        muteRecheck?.cancel(); muteRecheck = nil
+        floorSyncTask?.cancel(); floorSyncTask = nil
+        muteHold.reset()
+        lastSentTargets.removeAll()
+        lastSentPcmGain = 1
         volumeController.stop(session: streamGeneration)
     }
-    func scheduleVolumePush() {
-        guard volumePushTask == nil else { return }
-        let wait = Duration.milliseconds(200) - lastVolumePush.duration(to: .now)
+    func scheduleVolumePush(masterChanged: Bool = false) {
+        // Slider coalescing must never stretch a brief mute into the next
+        // word. Keep the receiver's quiet-end hold in updateVolumeIntent.
+        if phase == .streaming, (roomVolumePlan.pcmGain == 0) != (captureMasterGain == 0) {
+            volumePushTask?.cancel(); volumePushTask = nil
+            lastVolumePush = .now
+            updateVolumeIntent()
+            return
+        }
+        // Collect a burst of Mac keys into one room plan. Keep a fixed
+        // deadline so holding a key cannot postpone delivery indefinitely.
+        let groupMaster = masterChanged && phase == .streaming && roomMaster != nil
+        let now = ContinuousClock.now
+        let deadline = groupMaster ? now.advanced(by: .milliseconds(60))
+            : lastVolumePush.advanced(by: .milliseconds(200))
+        if volumePushTask != nil {
+            guard groupMaster, deadline < volumePushDeadline else { return }
+            volumePushTask?.cancel()
+            volumePushTask = nil
+        }
+        volumePushDeadline = deadline
+        let wait = now.duration(to: deadline)
         if wait <= .zero {
             lastVolumePush = .now
             updateVolumeIntent()
@@ -459,6 +504,16 @@ extension DALIStore {
         }
     }
 
+
+    /// Flush the last slider position once. The receiver coordinator still
+    /// serializes and spaces writes, including the final one.
+    func finishVolumeEdit() {
+        guard let pending = volumePushTask else { return }
+        pending.cancel()
+        volumePushTask = nil
+        lastVolumePush = .now
+        updateVolumeIntent()
+    }
 
     func fadeIn() async {
         let generation = streamGeneration
@@ -493,7 +548,11 @@ extension DALIStore {
 
     func resumePlayback() async {
         let generation = streamGeneration
-        guard streamIsCurrent(generation) else { return }
+        let command = playerCommandGeneration
+        func current() -> Bool {
+            streamIsCurrent(generation) && (!playerMode || (isPlaying && command == playerCommandGeneration))
+        }
+        guard current() else { return }
         let ids = sessionSpeakers().map(\.id)
         guard !ids.isEmpty else { return }
         func requiredIDs() -> Set<String> {
@@ -510,23 +569,23 @@ extension DALIStore {
         resetDriftAnchors()
         markHealth(of: Array(requiredIDs()), .connecting)
         await ensureChannelMix()
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         try? await api.setOutputs(ids: ids)
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         if playerMode {
             try? await api.play()
         } else {
             var uri = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil
             if uri == nil {
-                guard streamIsCurrent(generation) else { return }
+                guard current() else { return }
                 try? await api.rescan()
                 for _ in 0..<6 {
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    guard streamIsCurrent(generation) else { return }
+                    guard current() else { return }
                     if let u = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil { uri = u; break }
                 }
             }
-            guard streamIsCurrent(generation) else { return }
+            guard current() else { return }
             if let uri {
                 let dropped = capture.discardQueuedAudio()
                 if dropped > 0 {
@@ -536,27 +595,27 @@ extension DALIStore {
                 try? await api.playPipe(uri: uri)
             }
         }
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         for id in ids {
-            guard streamIsCurrent(generation) else { return }
+            guard current() else { return }
             try? await silenceOutput(id)
         }
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         try? await Task.sleep(nanoseconds: 1_200_000_000)
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         var checkedIDs = requiredIDs()
         var missing = await awaitOutputsReady(ids: checkedIDs, timeoutMs: 8_000)
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         missing = requiredIDs().subtracting(checkedIDs.subtracting(missing))
         if !missing.isEmpty {
             for sp in sessionSpeakers() where sp.enabled && missing.contains(sp.id) {
                 await recoverSpeaker(sp)
-                guard streamIsCurrent(generation) else { return }
+                guard current() else { return }
             }
             checkedIDs = requiredIDs()
             missing = await awaitOutputsReady(ids: checkedIDs, timeoutMs: 3_000)
         }
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         missing = requiredIDs().subtracting(checkedIDs.subtracting(missing))
         let confirmedReadyIDs = checkedIDs.subtracting(missing)
         guard missing.isEmpty else {
@@ -566,16 +625,16 @@ extension DALIStore {
             for id in missing { readyStrikes[id] = 0 }
             markHealth(of: Array(requiredIDs().intersection(confirmedReadyIDs)), .live)
             await fadeIn()
-            guard streamIsCurrent(generation) else { return }
+            guard current() else { return }
             let enginePlaying = (try? await api.playerState())?.state == "play"
-            guard streamIsCurrent(generation) else { return }
+            guard current() else { return }
             noteResumeOutcome(ok: enginePlaying)
             return
         }
         await fadeIn()
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         let st = try? await api.playerState()
-        guard streamIsCurrent(generation) else { return }
+        guard current() else { return }
         if st?.state == "play" {
             let ready = requiredIDs().intersection(confirmedReadyIDs)
             markHealth(of: Array(ready), .live)
@@ -600,7 +659,7 @@ extension DALIStore {
         resumeCooldownUntil = Date().addingTimeInterval(cooldown)
         dlog("resume failed x\(resumeFailStreak); next automatic attempt in \(Int(cooldown))s")
         if resumeFailStreak >= 5 {
-            abortWithError("The room stopped playing and could not be restored. Press Play to retry.",
+            abortWithError("The room stopped playing and could not be restored.",
                            event: "resume_gave_up")
         }
     }

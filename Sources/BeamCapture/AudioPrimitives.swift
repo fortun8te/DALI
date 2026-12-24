@@ -176,7 +176,7 @@ public enum AudioSourceActivity {
         var processes = [ProcessOutput]()
         for obj in objects {
             let pid = (HAL.prop(obj, kAudioProcessPropertyPID) as UInt32?).map { pid_t(bitPattern: $0) }
-            if source == .system, pid == ownPID || CallAudio.isCallProcess(obj) { continue }
+            if source == .system, pid == ownPID || CallAudio.isLeftOut(obj) { continue }
             if case .process(let selectedPID) = source, let pid, pid != selectedPID { continue }
             let running = (HAL.prop(obj, kAudioProcessPropertyIsRunningOutput) as UInt32?).map { $0 != 0 }
             processes.append(ProcessOutput(pid: pid, isRunningOutput: running))

@@ -106,8 +106,10 @@ final class TapConsumer: @unchecked Sendable {
                         ring.copyOut(m, count: payload, at: TapContext.recordHeaderBytes + i * payload)
                         let p = m.assumingMemoryBound(to: Float.self)
                         for j in 0..<(frames * perBuffer) {
+                            // Past full scale is real music here. Clipping it now would be
+                            // audible for good; the converter turns it down instead.
                             let v = p[j], a = abs(v)
-                            if a < 1e-20 || a > 1.0 || a.isNaN { p[j] = a > 1.0 ? (v > 0 ? 1.0 : -1.0) : 0 }
+                            if a < 1e-20 || a > 8.0 || a.isNaN { p[j] = a > 8.0 ? (v > 0 ? 8.0 : -8.0) : 0 }
                         }
                     }
                 }
@@ -229,7 +231,7 @@ public final class ProcessTap: @unchecked Sendable {
         let desc: CATapDescription
         switch source {
         case .system:
-            var calls = CallAudio.keepCallsOnMac ? CallAudio.callProcessObjects(in: CallAudio.currentProcesses()) : []
+            var calls = CallAudio.leftOutObjects(in: CallAudio.currentProcesses())
             if excludeOwnProcess {
                 let own = ownExclusion()
                 guard !own.isEmpty else { throw TapError(stage: "own process not an audio client", status: -4) }
@@ -332,10 +334,11 @@ public final class ProcessTap: @unchecked Sendable {
         else if (HAL.prop(aggregateID, kAudioDevicePropertyDeviceIsAlive) as UInt32?) == 0 { reason = "aggregate_dead" }
         else if Self.defaultOutputDeviceUID() != anchorUID { reason = "default_output_changed" }
         else if startRate > 0, abs(Self.nominalRate(aggregateID) - startRate) > 0.5 { reason = "rate_changed" }
-        else if let f = tapFormat, let now = Self.currentTapFormat(tapID),
-                now.sampleRate != f.sampleRate || now.channelCount != f.channelCount { reason = "tap_format_changed" }
+        // The ring's buffer layout is fixed at creation. Interleaving and
+        // sample type can change while channel count and sample rate stay put.
+        else if let f = tapFormat, let now = Self.currentTapFormat(tapID), now != f { reason = "tap_format_changed" }
         else if trigger == "process_list_changed", let excluded = excludedCallObjects {
-            let requested = Set((CallAudio.keepCallsOnMac ? CallAudio.callProcessObjects(in: CallAudio.currentProcesses()) : []) + ownExclusion())
+            let requested = Set(CallAudio.leftOutObjects(in: CallAudio.currentProcesses()) + ownExclusion())
             let result = ProcessTapExclusionRefresh.apply(
                 previous: excluded, requested: requested,
                 isCurrent: { !self.stopping.load(ordering: .acquiring) && self.eventGeneration.load(ordering: .acquiring) == generation },

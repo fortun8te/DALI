@@ -37,24 +37,33 @@ final class SpeakerTestSignalTests: XCTestCase {
         XCTAssertEqual(stop[stop.count - 2], 0, "a ramp ends in true silence")
     }
 
-    /// Once round the room: the sound starts ahead, in phase, and is opposite in phase
-    /// halfway round, which is what tells the decoder it is behind the listener.
-    func testTheCircleSteersFromAheadToBehind() {
+    func testBothPlaysTheSameSoundInBothChannels() {
         var signal = SpeakerTestSignal()
-        func relation(_ samples: [Int16]) -> Double {
-            var cross = 0.0, power = 0.0
-            for f in stride(from: 0, to: samples.count - 1, by: 2) {
-                let l = Double(samples[f]), r = Double(samples[f + 1])
-                cross += l * r; power += l * l + r * r
-            }
-            return 2 * cross / power
+        let both = run(.both, signal: &signal)
+        XCTAssertGreaterThan(rms(both, channel: 0), 0.03)
+        XCTAssertTrue(stride(from: 0, to: both.count, by: 2).allSatisfy { both[$0] == both[$0 + 1] })
+    }
+
+    func testTheSideFaderOnlyTurnsTheOtherSideDown() {
+        let music = (0..<8_820).map { Int16(truncatingIfNeeded: ($0 * 7_919) % 60_000 - 30_000) }
+        func fade(_ position: Double, _ fader: inout StereoFader) -> [Int16] {
+            var data = music.withUnsafeBytes { Data($0) }
+            fader.apply(position, to: &data)
+            return data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         }
-        let ahead = run(.circle, frames: 2_205, signal: &signal)
-        XCTAssertGreaterThan(relation(ahead), 0.8)
-        _ = run(.circle, frames: 105_840, signal: &signal)   // to just before halfway round
-        let behind = run(.circle, frames: 4_410, signal: &signal)
-        XCTAssertLessThan(relation(behind), -0.8)
-        XCTAssertLessThan(abs(rms(behind, channel: 0) - rms(behind, channel: 1)), 0.03)
+        var fader = StereoFader()
+        XCTAssertEqual(fade(0, &fader), music, "the middle is the recording, bit for bit")
+        let moving = fade(-1, &fader)
+        XCTAssertLessThan(abs(Int(moving[1]) - Int(music[1])), 32, "it moves, it does not jump")
+        let left = fade(-1, &fader)
+        for i in stride(from: 0, to: music.count, by: 2) { XCTAssertEqual(left[i], music[i]); XCTAssertEqual(left[i + 1], 0) }
+        _ = fade(1, &fader)
+        let right = fade(1, &fader)
+        for i in stride(from: 0, to: music.count, by: 2) { XCTAssertEqual(right[i], 0); XCTAssertEqual(right[i + 1], music[i + 1]) }
+        _ = fade(0, &fader)
+        XCTAssertEqual(fade(.nan, &fader), music, "and it comes all the way back")
+        XCTAssertEqual(StereoFader.levels(0.5).first, 0.5)
+        XCTAssertEqual(StereoFader.levels(0.5).second, 1)
     }
 
     func testSilenceReplacesTheCapturedAudio() {

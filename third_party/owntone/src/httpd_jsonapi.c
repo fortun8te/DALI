@@ -1761,6 +1761,13 @@ jsonapi_reply_outputs_put_byid(struct httpd_request *hreq)
 	goto error;
     }
 
+  if (jparse_contains_key(request, "test_circle", json_type_boolean))
+    {
+      ret = player_test_circle_set(jparse_bool_from_obj(request, "test_circle"));
+      if (ret < 0)
+	goto error;
+    }
+
   if (jparse_contains_key(request, "channel_mix", json_type_int))
     {
       int channel_mix = jparse_int_from_obj(request, "channel_mix");

@@ -34,6 +34,18 @@ final class CallAudioTests: XCTestCase {
         XCTAssertEqual(CallAudio.callProcessObjects(in: list), [11, 13])
     }
 
+    func testCleanMicIsAlwaysLeftOutOfTheRoom() {
+        let list = [
+            CallAudio.Process(object: 10, pid: 100, bundleID: "com.spotify.client", isRunningInput: false),
+            CallAudio.Process(object: 11, pid: 101, bundleID: "us.zoom.xos", isRunningInput: true),
+            CallAudio.Process(object: 12, pid: 102, bundleID: "com.fortun8te.cleanmic", isRunningInput: true),
+            CallAudio.Process(object: 13, pid: 103, bundleID: nil, isRunningInput: false),
+        ]
+        XCTAssertEqual(CallAudio.leftOutObjects(in: list, keepCalls: false), [12])
+        XCTAssertEqual(CallAudio.leftOutObjects(in: list, keepCalls: true), [11, 12])
+        XCTAssertFalse(CallAudio.isCallApp(bundleID: "com.fortun8te.cleanmic"))
+    }
+
     func testOnlyAnExcludedCallCanDuckTheSystemMix() {
         let own = CallAudio.Process(object: 1, pid: 42, bundleID: "com.dali.app", isRunningInput: true)
         let meet = CallAudio.Process(object: 2, pid: 77, bundleID: "com.google.Chrome", isRunningInput: true)
@@ -84,6 +96,6 @@ final class CallAudioTests: XCTestCase {
         // Owner decision 2026-10-19: calls go through the room speakers, not the Mac.
         XCTAssertFalse(CallAudio.keepCallsOnMac)
         XCTAssertFalse(CallAudio.micInUseByOtherApps())
-        XCTAssertFalse(CallAudio.isCallProcess(0))
+        XCTAssertFalse(CallAudio.isLeftOut(0))
     }
 }

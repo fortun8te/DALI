@@ -593,7 +593,7 @@ index e8474c9..fcd37c4 100644
  {
    // Name of the output
 diff --git a/src/outputs/airplay.c b/src/outputs/airplay.c
-index 4290b75..86d514e 100644
+index 4290b75..495b91a 100644
 --- a/src/outputs/airplay.c
 +++ b/src/outputs/airplay.c
 @@ -24,6 +24,7 @@
@@ -647,50 +647,79 @@ index 4290b75..86d514e 100644
  
  #define AIRPLAY_MD_DELAY_STARTUP      15360
  #define AIRPLAY_MD_DELAY_SWITCH       (AIRPLAY_MD_DELAY_STARTUP * 2)
-@@ -208,11 +241,62 @@ struct airplay_extra
+@@ -208,11 +241,91 @@ struct airplay_extra
    bool use_ptp;
  };
  
-+// DALI: rear surround state (see channel_mix_apply())
++// DALI: surround state (see channel_mix_apply())
 +#define REAR_HISTORY_FRAMES 2048
-+#define REAR_ALLPASS_FRAMES 1024
++#define REAR_ALLPASS_FRAMES 1536
 +#define REAR_FFT_FRAMES 512
 +#define REAR_FFT_HOP 128
 +#define REAR_FFT_BINS (REAR_FFT_FRAMES / 2 + 1)
-+#define REAR_DELAY_MS 12
++#define REAR_DELAY_MS 13
 +#define REAR_ALLPASS_GAIN 0.5f
++// What the back does above the bass: direct sound steps back, ambience comes
++// forward, and a slow leveller puts the pair back at the loudness it was set to.
++#define REAR_DIRECT_GAIN 0.60f
++#define REAR_AMBIENCE_GAIN 1.12f
++#define REAR_MAKEUP_MIN 0.71f
++#define REAR_MAKEUP_MAX 1.67f
++#define REAR_MAKEUP_START 1.05f
++// Ambience never comes back more than 3 dB over the recording.
++#define REAR_SPREAD_MAX 1.41f
 +
 +struct rear_state
 +{
++  // The newest REAR_FFT_FRAMES of the song. Doubles as the shared delay line:
++  // the sample about to be overwritten is the one every speaker plays now.
++  float input[2][REAR_FFT_FRAMES];
++  unsigned input_pos;
++  unsigned hop_count;
++  bool idle;
++  float wet;
++  float wet_step;
++
++  // Overlap-add of what is changed relative to the song, and of the ambience.
++  float change[2][REAR_FFT_FRAMES];
++  float ambient[2][REAR_FFT_FRAMES];
++  unsigned output_pos;
++
 +  float history[2][REAR_HISTORY_FRAMES];
 +  unsigned pos;
 +  unsigned delay;
 +  float allpass[2][2][REAR_ALLPASS_FRAMES];
 +  unsigned allpass_len[2][2];
 +  unsigned allpass_pos[2][2];
-+  float wet;
-+  float wet_step;
-+  float input[2][REAR_FFT_FRAMES];
-+  float output[2][REAR_FFT_FRAMES];
-+  unsigned input_pos;
-+  unsigned output_pos;
-+  unsigned hop_count;
++
 +  float window[REAR_FFT_FRAMES];
 +  float twiddle_re[REAR_FFT_FRAMES / 2];
 +  float twiddle_im[REAR_FFT_FRAMES / 2];
 +  uint16_t reversed[REAR_FFT_FRAMES];
++  float above_bass[REAR_FFT_BINS];
++  float loudness[REAR_FFT_BINS];
++
 +  float power_left[REAR_FFT_BINS];
 +  float power_right[REAR_FFT_BINS];
 +  float cross_re[REAR_FFT_BINS];
 +  float cross_im[REAR_FFT_BINS];
 +  float ambience[REAR_FFT_BINS];
 +  float surround[REAR_FFT_BINS];
-+  float bass_weight[REAR_FFT_BINS];
 +  float opposed_pan[REAR_FFT_BINS];
 +  float spec_re[REAR_FFT_FRAMES];
 +  float spec_im[REAR_FFT_FRAMES];
++  float amb_re[REAR_FFT_FRAMES];
++  float amb_im[REAR_FFT_FRAMES];
++  float steering;
 +  float measure_step;
 +  float mask_step;
++
++  float level_in;
++  float level_out;
++  float level_step;
++  float makeup;
++  float makeup_step;
++
 +  float rear_peak_gain;
 +  float rear_peak_release;
 +};
@@ -710,7 +739,7 @@ index 4290b75..86d514e 100644
    // ALAC encoder and buffer for encoded data
    struct encode_ctx *encode_ctx;
    struct evbuffer *encoded_buffer;
-@@ -257,6 +341,7 @@ struct airplay_session
+@@ -257,6 +370,7 @@ struct airplay_session
    bool supports_encryption;
  
    struct event *deferredev;
@@ -718,7 +747,7 @@ index 4290b75..86d514e 100644
  
    int reqs_in_flight;
    int cseq;
-@@ -283,6 +368,33 @@ struct airplay_session
+@@ -283,6 +397,33 @@ struct airplay_session
    // amplifier or DSP delays)
    int offset_samples;
  
@@ -752,7 +781,7 @@ index 4290b75..86d514e 100644
    char *local_v4_address;
    char *local_v6_address;
    char local_mac_address[18];
-@@ -492,6 +604,9 @@ sequence_start(enum airplay_seq_type seq_type, struct airplay_session *session,
+@@ -492,6 +633,9 @@ sequence_start(enum airplay_seq_type seq_type, struct airplay_session *session,
  static void
  sequence_continue(struct airplay_seq_ctx *seq_ctx);
  
@@ -762,7 +791,7 @@ index 4290b75..86d514e 100644
  
  /* ------------------------------- MISC HELPERS ----------------------------- */
  
-@@ -1136,7 +1251,17 @@ master_session_cleanup(struct airplay_master_session *ams)
+@@ -1136,7 +1280,17 @@ master_session_cleanup(struct airplay_master_session *ams)
  	; /* EMPTY */
  
        if (!s)
@@ -781,17 +810,18 @@ index 4290b75..86d514e 100644
        else
  	s->next = ams->next;
      }
-@@ -1144,8 +1269,398 @@ master_session_cleanup(struct airplay_master_session *ams)
+@@ -1144,8 +1298,492 @@ master_session_cleanup(struct airplay_master_session *ams)
    master_session_free(ams);
  }
  
-+// Front and rear use the same short-time analysis and overlap-add latency.
-+// The rear adds a short, symmetric delay and decorrelates the two channels.
++// Every stereo stream is delayed by one analysis window, Surround on or off, so
++// all speakers stay in step and the switch never moves the sound in time.
 +static void
 +rear_state_init(struct rear_state *state, int sample_rate)
 +{
 +  static const float allpass_ms[2][2] = { { 2.3f, 5.9f }, { 3.1f, 7.3f } };
 +  int rate = sample_rate > 0 ? sample_rate : 44100;
++  float hop = (float)REAR_FFT_HOP / (float)rate;
 +  unsigned delay = (unsigned)((float)rate * REAR_DELAY_MS / 1000.0f);
 +  int c;
 +  int k;
@@ -800,8 +830,11 @@ index 4290b75..86d514e 100644
 +  memset(state, 0, sizeof(*state));
 +  state->wet = 1.0f;
 +  state->wet_step = 1.0f / (0.04f * (float)rate);
-+  state->measure_step = 1.0f - expf(-(float)REAR_FFT_HOP / (0.030f * (float)rate));
-+  state->mask_step = 1.0f - expf(-(float)REAR_FFT_HOP / (0.025f * (float)rate));
++  state->measure_step = 1.0f - expf(-hop / 0.030f);
++  state->mask_step = 1.0f - expf(-hop / 0.025f);
++  state->level_step = 1.0f - expf(-hop / 2.0f);
++  state->makeup = REAR_MAKEUP_START;
++  state->makeup_step = 1.0f - expf(-hop / 3.0f);
 +  state->rear_peak_gain = 1.0f;
 +  state->rear_peak_release = 1.0f - expf(-1.0f / (0.080f * (float)rate));
 +  state->delay = delay < REAR_HISTORY_FRAMES ? delay : REAR_HISTORY_FRAMES - 1;
@@ -833,8 +866,12 @@ index 4290b75..86d514e 100644
 +  for (k = 0; k < REAR_FFT_BINS; k++)
 +    {
 +      float hz = (float)k * (float)rate / (float)REAR_FFT_FRAMES;
-+      float weight = fminf(1.0f, hz / 250.0f);
-+      state->bass_weight[k] = weight * weight * (3.0f - 2.0f * weight);
++      float weight = fmaxf(0.0f, fminf(1.0f, (hz - 120.0f) / 280.0f));
++      float presence = fmaxf(0.0f, fminf(1.0f, (hz - 1000.0f) / 1500.0f));
++
++      state->above_bass[k] = weight * weight * (3.0f - 2.0f * weight);
++      // Close to how loud each band sounds, so the leveller matches loudness.
++      state->loudness[k] = state->above_bass[k] * (1.0f + 1.5f * presence);
 +    }
 +}
 +
@@ -844,13 +881,12 @@ index 4290b75..86d514e 100644
 +  return (value > -1e-12f && value < 1e-12f) ? 0.0f : value;
 +}
 +
-+// In-place complex FFT of the state's spectrum buffer; `inverse` conjugates the twiddles.
++// In-place complex FFT; `inverse` conjugates the twiddles.
 +static void
-+rear_fft(struct rear_state *state, bool inverse)
++rear_fft(const struct rear_state *state, float *restrict re, float *restrict im, bool inverse)
 +{
-+  float *re = state->spec_re;
-+  float *im = state->spec_im;
-+  unsigned n = REAR_FFT_FRAMES;
++  const unsigned n = REAR_FFT_FRAMES;
++  const float sign = inverse ? -1.0f : 1.0f;
 +  unsigned i;
 +  unsigned size;
 +
@@ -870,19 +906,21 @@ index 4290b75..86d514e 100644
 +      unsigned start;
 +      for (start = 0; start < n; start += size)
 +	{
++	  float *ar = re + start;
++	  float *ai = im + start;
++	  float *br = ar + half;
++	  float *bi = ai + half;
 +	  unsigned k;
 +	  for (k = 0; k < half; k++)
 +	    {
 +	      float wr = state->twiddle_re[k * step];
-+	      float wi = inverse ? -state->twiddle_im[k * step] : state->twiddle_im[k * step];
-+	      unsigned a = start + k;
-+	      unsigned b = a + half;
-+	      float tr = wr * re[b] - wi * im[b];
-+	      float ti = wr * im[b] + wi * re[b];
-+	      re[b] = re[a] - tr;
-+	      im[b] = im[a] - ti;
-+	      re[a] += tr;
-+	      im[a] += ti;
++	      float wi = sign * state->twiddle_im[k * step];
++	      float tr = wr * br[k] - wi * bi[k];
++	      float ti = wr * bi[k] + wi * br[k];
++	      br[k] = ar[k] - tr;
++	      bi[k] = ai[k] - ti;
++	      ar[k] += tr;
++	      ai[k] += ti;
 +	    }
 +	}
 +    }
@@ -904,6 +942,35 @@ index 4290b75..86d514e 100644
 +  return 0.25f * below + 0.5f * mask[bin] + 0.25f * above;
 +}
 +
++static void
++rear_overlap_add(struct rear_state *state, float out[2][REAR_FFT_FRAMES], const float *re, const float *im)
++{
++  unsigned i;
++
++  for (i = 0; i < REAR_FFT_FRAMES; i++)
++    {
++      unsigned at = (state->output_pos + i) % REAR_FFT_FRAMES;
++      float scale = state->window[i] * 0.5f / (float)REAR_FFT_FRAMES;
++      out[0][at] = flush_tiny(out[0][at] + re[i] * scale);
++      out[1][at] = flush_tiny(out[1][at] + im[i] * scale);
++    }
++}
++
++// Packs the spectra of two real channels into one complex transform.
++static inline void
++rear_pack(float *re, float *im, unsigned k, float lr, float li, float rr, float ri)
++{
++  unsigned m = (REAR_FFT_FRAMES - k) % REAR_FFT_FRAMES;
++
++  re[k] = lr - ri;
++  im[k] = li + rr;
++  if (m != k)
++    {
++      re[m] = lr + ri;
++      im[m] = rr - li;
++    }
++}
++
 +// Estimate diffuse energy from complex coherence and phase-encoded surround
 +// from negative correlation. A stable interchannel delay stays coherent, even
 +// when the real correlation alone would mistake it for ambience.
@@ -911,6 +978,11 @@ index 4290b75..86d514e 100644
 +rear_process_hop(struct rear_state *state, int mode)
 +{
 +  const unsigned n = REAR_FFT_FRAMES;
++  float step = state->measure_step;
++  float steered = 0.0f;
++  float heard = 0.0f;
++  float loud_in = 0.0f;
++  float loud_out = 0.0f;
 +  unsigned i;
 +  unsigned k;
 +
@@ -920,7 +992,7 @@ index 4290b75..86d514e 100644
 +      state->spec_re[i] = state->input[0][at] * state->window[i];
 +      state->spec_im[i] = state->input[1][at] * state->window[i];
 +    }
-+  rear_fft(state, false);
++  rear_fft(state, state->spec_re, state->spec_im, false);
 +
 +  for (k = 0; k < REAR_FFT_BINS; k++)
 +    {
@@ -929,7 +1001,6 @@ index 4290b75..86d514e 100644
 +      float li = 0.5f * (state->spec_im[k] - state->spec_im[m]);
 +      float rr = 0.5f * (state->spec_im[k] + state->spec_im[m]);
 +      float ri = 0.5f * (state->spec_re[m] - state->spec_re[k]);
-+      float step = state->measure_step;
 +      float l;
 +      float r;
 +      float normalizer;
@@ -949,19 +1020,35 @@ index 4290b75..86d514e 100644
 +      imag = state->cross_im[k] / normalizer;
 +      coherence = sqrtf(real * real + imag * imag);
 +      balance = 2.0f * normalizer / (l + r + 2.0f);
-+      ambience = rear_smoothstep((l + r) / 8.0f) * rear_smoothstep((0.85f - coherence) / 0.70f)
-+	* rear_smoothstep((balance - 0.35f) / 0.55f);
 +      // Require both channels and a phase near opposition. Direct panning and
 +      // mild stereo phase differences leave the front alone.
 +      surround = rear_smoothstep((-real - 0.64f) / 0.22f)
 +	* rear_smoothstep((balance - 0.21f) / 0.22f);
-+      // A strongly panned, phase-encoded effect has unequal amplitudes.
-+      // Remove it in that ratio so it does not leave a phantom centre.
-+      state->opposed_pan[k] = flush_tiny(state->opposed_pan[k] + step *
-+	  (((l - r) / (l + r + 2.0f)) * rear_smoothstep((0.72f - balance) / 0.27f) - state->opposed_pan[k]));
-+      state->ambience[k] = flush_tiny(state->ambience[k] + state->mask_step * (ambience - state->ambience[k]));
 +      state->surround[k] = flush_tiny(state->surround[k] + state->mask_step * (surround - state->surround[k]));
++      steered += state->loudness[k] * (l + r) * state->surround[k];
++      heard += state->loudness[k] * (l + r);
++      if (mode == 2)
++	{
++	  // A strongly panned, phase-encoded effect has unequal amplitudes.
++	  // Remove it in that ratio so it does not leave a phantom centre.
++	  state->opposed_pan[k] = flush_tiny(state->opposed_pan[k] + step *
++	      (((l - r) / (l + r + 2.0f)) * rear_smoothstep((0.72f - balance) / 0.27f) - state->opposed_pan[k]));
++	}
++      else
++	{
++	  ambience = rear_smoothstep((l + r) / 8.0f) * rear_smoothstep((0.85f - coherence) / 0.70f)
++	    * rear_smoothstep((balance - 0.35f) / 0.55f);
++	  state->ambience[k] = flush_tiny(state->ambience[k] + state->mask_step * (ambience - state->ambience[k]));
++	}
 +    }
++
++  // A sound really mixed to sit behind fills much of the spectrum. A few
++  // opposed bands in an ordinary song or a compressed video do not count, so
++  // there the front stays the recording, bit for bit.
++  steered = rear_smoothstep((steered / (heard + 1.0f) - 0.25f) / 0.30f);
++  state->steering = flush_tiny(state->steering + state->mask_step * (steered - state->steering));
++  if (mode == 2 && state->steering < 0.001f)
++    return;
 +
 +  for (k = 0; k < REAR_FFT_BINS; k++)
 +    {
@@ -970,59 +1057,62 @@ index 4290b75..86d514e 100644
 +      float li = 0.5f * (state->spec_im[k] - state->spec_im[m]);
 +      float rr = 0.5f * (state->spec_im[k] + state->spec_im[m]);
 +      float ri = 0.5f * (state->spec_re[m] - state->spec_re[k]);
-+      float bass = state->bass_weight[k];
++      float above = state->above_bass[k];
 +      float surround = rear_smooth_mask(state->surround, k);
-+      float direct;
-+      float side;
-+      float pan = 0.0f;
 +
 +      if (mode == 2)
 +	{
 +	  // Only subtract side energy. The original mid (dialogue, lead vocal,
 +	  // kick) survives even in a bin that also contains a surround effect.
-+	  direct = 1.0f;
-+	  side = -0.94f * surround * bass;
-+	  pan = rear_smooth_mask(state->opposed_pan, k);
++	  float side = -0.94f * surround * above * state->steering;
++	  float pan = rear_smooth_mask(state->opposed_pan, k);
++	  float sr = 0.5f * side * (lr - rr);
++	  float si = 0.5f * side * (li - ri);
++
 +	  // Convert power pan to amplitude pan for the subtraction.
 +	  pan /= 1.0f + sqrtf(fmaxf(0.0f, 1.0f - pan * pan));
++	  rear_pack(state->spec_re, state->spec_im, k,
++	    (1.0f + pan) * sr, (1.0f + pan) * si, -(1.0f - pan) * sr, -(1.0f - pan) * si);
 +	}
 +      else
 +	{
-+	  float ambience = rear_smooth_mask(state->ambience, k);
-+	  float width = fmaxf(surround, ambience);
++	  // Split each band by power, so moving between the two never dips.
++	  float wide = rear_smoothstep(fmaxf(surround, rear_smooth_mask(state->ambience, k)));
++	  float direct = REAR_DIRECT_GAIN * sqrtf(1.0f - wide);
++	  float ambient = REAR_AMBIENCE_GAIN * sqrtf(wide);
++	  float loud = state->loudness[k] * (lr * lr + li * li + rr * rr + ri * ri);
++	  // Above the bass nothing is played twice at the same moment: the back
++	  // answers the front a little later, with its own left and right. That
++	  // is what makes the room open up, at the loudness it was set to.
++	  // Hand over by power: the two parts are not in step, so this keeps the level.
++	  float change = sqrtf(1.0f - above * above) - 1.0f;
++	  float spread = above * fminf(REAR_SPREAD_MAX, state->makeup * sqrtf(direct * direct + ambient * ambient));
 +
-+	  // Leave a quiet fill for mono and panned sources. On wide material,
-+	  // give the difference signal more room and keep the bass up front.
-+	  direct = 0.16f + bass * (0.04f + 0.70f * width);
-+	  side = bass * (0.23f * ambience + 0.20f * surround * (1.0f - surround));
-+	}
-+
-+      {
-+	float sr = 0.5f * side * (lr - rr);
-+	float si = 0.5f * side * (li - ri);
-+	lr = direct * lr + (1.0f + pan) * sr;
-+	li = direct * li + (1.0f + pan) * si;
-+	rr = direct * rr - (1.0f - pan) * sr;
-+	ri = direct * ri - (1.0f - pan) * si;
-+      }
-+
-+      // Pack the two real spectra back into one complex inverse transform.
-+      state->spec_re[k] = lr - ri;
-+      state->spec_im[k] = li + rr;
-+      if (m != k)
-+	{
-+	  state->spec_re[m] = lr + ri;
-+	  state->spec_im[m] = rr - li;
++	  loud_in += loud;
++	  loud_out += loud * (direct * direct + ambient * ambient);
++	  rear_pack(state->amb_re, state->amb_im, k, spread * lr, spread * li, spread * rr, spread * ri);
++	  rear_pack(state->spec_re, state->spec_im, k, change * lr, change * li, change * rr, change * ri);
 +	}
 +    }
-+  rear_fft(state, true);
++  rear_fft(state, state->spec_re, state->spec_im, true);
++  rear_overlap_add(state, state->change, state->spec_re, state->spec_im);
++  if (mode == 2)
++    return;
 +
-+  for (i = 0; i < n; i++)
++  rear_fft(state, state->amb_re, state->amb_im, true);
++  rear_overlap_add(state, state->ambient, state->amb_re, state->amb_im);
++
++  // Keep the pair as loud as it was set. Far slower than music moves, so it
++  // cannot pump, and it holds still through silence.
++  if (loud_in > 1e6f)
 +    {
-+      unsigned at = (state->output_pos + i) % n;
-+      float scale = state->window[i] * 0.5f / (float)n;
-+      state->output[0][at] = flush_tiny(state->output[0][at] + state->spec_re[i] * scale);
-+      state->output[1][at] = flush_tiny(state->output[1][at] + state->spec_im[i] * scale);
++      float wanted;
++
++      state->level_in += state->level_step * (loud_in - state->level_in);
++      state->level_out += state->level_step * (loud_out - state->level_out);
++      wanted = sqrtf(state->level_in / fmaxf(state->level_out, 1.0f));
++      wanted = fmaxf(REAR_MAKEUP_MIN, fminf(REAR_MAKEUP_MAX, wanted));
++      state->makeup += state->makeup_step * (wanted - state->makeup);
 +    }
 +}
 +
@@ -1044,69 +1134,102 @@ index 4290b75..86d514e 100644
 +  return (int)lrintf(fmaxf(-32768.0f, fminf(32767.0f, value)));
 +}
 +
++// Forget everything heard before Surround was switched off, keep the song itself.
++static void
++rear_rest(struct rear_state *state)
++{
++  memset(state->change, 0, sizeof(state->change));
++  memset(state->ambient, 0, sizeof(state->ambient));
++  memset(state->history, 0, sizeof(state->history));
++  memset(state->allpass, 0, sizeof(state->allpass));
++  memset(state->power_left, 0, sizeof(state->power_left));
++  memset(state->power_right, 0, sizeof(state->power_right));
++  memset(state->cross_re, 0, sizeof(state->cross_re));
++  memset(state->cross_im, 0, sizeof(state->cross_im));
++  memset(state->ambience, 0, sizeof(state->ambience));
++  memset(state->surround, 0, sizeof(state->surround));
++  memset(state->opposed_pan, 0, sizeof(state->opposed_pan));
++  state->rear_peak_gain = 1.0f;
++  state->idle = true;
++}
++
++// mode 0 is the song as is, 1 the back of Surround, 2 the front. All of them,
++// and `direct` (Surround off, speaker tests), leave with the same delay.
 +static void
 +channel_mix_apply(uint8_t *buf, size_t size, int channels, int bits_per_sample, int mode, struct rear_state *state, bool direct)
 +{
 +  size_t i;
 +
-+  if ((mode != 1 && mode != 2) || !state || channels != 2 || bits_per_sample != 16)
++  if (mode < 0 || mode > 2 || !state || channels != 2 || bits_per_sample != 16)
 +    return;
 +
 +  for (i = 0; i + 3 < size; i += 4)
 +    {
-+      float left = (float)(int16_t)(buf[i] | (buf[i + 1] << 8));
-+      float right = (float)(int16_t)(buf[i + 2] | (buf[i + 3] << 8));
-+      unsigned pos = state->pos;
-+      unsigned out_at = state->output_pos;
-+      float rear_left;
-+      float rear_right;
-+      int out_left;
-+      int out_right;
++      unsigned at = state->input_pos;
++      float left = state->input[0][at];
++      float right = state->input[1][at];
++      int out_left = (int)left;
++      int out_right = (int)right;
 +
-+      state->input[0][state->input_pos] = left;
-+      state->input[1][state->input_pos] = right;
-+      state->input_pos = (state->input_pos + 1) % REAR_FFT_FRAMES;
++      state->input[0][at] = (float)(int16_t)(buf[i] | (buf[i + 1] << 8));
++      state->input[1][at] = (float)(int16_t)(buf[i + 2] | (buf[i + 3] << 8));
++      state->input_pos = (at + 1) % REAR_FFT_FRAMES;
 +
-+      rear_left = state->output[0][out_at];
-+      rear_right = state->output[1][out_at];
-+      state->output[0][out_at] = 0.0f;
-+      state->output[1][out_at] = 0.0f;
-+      state->output_pos = (out_at + 1) % REAR_FFT_FRAMES;
-+
-+      if (++state->hop_count >= REAR_FFT_HOP)
++      if (mode == 0 || (direct && state->wet <= state->wet_step))
 +	{
-+	  state->hop_count = 0;
-+	  rear_process_hop(state, mode);
++	  // Plain song: no analysis, no rounding, exact samples.
++	  state->wet = 0.0f;
++	  if (!state->idle)
++	    rear_rest(state);
 +	}
-+
-+      if (mode == 1)
++      else
 +	{
-+	  float peak;
-+	  float gain;
++	  unsigned out_at = state->output_pos;
++	  float change_left = state->change[0][out_at];
++	  float change_right = state->change[1][out_at];
++	  float ambient_left = state->ambient[0][out_at];
++	  float ambient_right = state->ambient[1][out_at];
 +
-+	  rear_left = rear_allpass(state, 0, 1, rear_allpass(state, 0, 0, rear_left));
-+	  rear_right = rear_allpass(state, 1, 1, rear_allpass(state, 1, 0, rear_right));
-+	  state->history[0][pos] = rear_left;
-+	  state->history[1][pos] = rear_right;
-+	  rear_left = state->history[0][(pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES];
-+	  rear_right = state->history[1][(pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES];
-+	  state->pos = (pos + 1) % REAR_HISTORY_FRAMES;
++	  state->idle = false;
++	  state->change[0][out_at] = state->change[1][out_at] = 0.0f;
++	  state->ambient[0][out_at] = state->ambient[1][out_at] = 0.0f;
++	  state->output_pos = (out_at + 1) % REAR_FFT_FRAMES;
++	  if (++state->hop_count >= REAR_FFT_HOP)
++	    {
++	      state->hop_count = 0;
++	      rear_process_hop(state, mode);
++	    }
 +
-+	  // Link the channels so peak protection does not pull the image to one side.
-+	  peak = fmaxf(fabsf(rear_left), fabsf(rear_right));
-+	  gain = 1.0f + (state->rear_peak_gain - 1.0f) * (1.0f - state->rear_peak_release);
-+	  state->rear_peak_gain = fminf(gain, 32000.0f / fmaxf(32000.0f, peak));
-+	  rear_left *= state->rear_peak_gain;
-+	  rear_right *= state->rear_peak_gain;
++	  state->wet += direct ? -state->wet_step : state->wet_step;
++	  state->wet = fmaxf(0.0f, fminf(1.0f, state->wet));
++
++	  if (mode == 1)
++	    {
++	      unsigned pos = state->pos;
++	      unsigned then = (pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES;
++	      float gain;
++
++	      state->history[0][pos] = rear_allpass(state, 0, 1, rear_allpass(state, 0, 0, ambient_left));
++	      state->history[1][pos] = rear_allpass(state, 1, 1, rear_allpass(state, 1, 0, ambient_right));
++	      state->pos = (pos + 1) % REAR_HISTORY_FRAMES;
++	      left += state->wet * (change_left + state->history[0][then]);
++	      right += state->wet * (change_right + state->history[1][then]);
++
++	      // Link the channels so peak protection does not pull the image to one side.
++	      gain = state->rear_peak_gain + (1.0f - state->rear_peak_gain) * state->rear_peak_release;
++	      state->rear_peak_gain = fminf(gain, 32000.0f / fmaxf(32000.0f, fmaxf(fabsf(left), fabsf(right))));
++	      gain = 1.0f + state->wet * (state->rear_peak_gain - 1.0f);
++	      left *= gain;
++	      right *= gain;
++	    }
++	  else
++	    {
++	      left += state->wet * change_left;
++	      right += state->wet * change_right;
++	    }
++	  out_left = surround_pcm16(left);
++	  out_right = surround_pcm16(right);
 +	}
-+
-+      // Keep the analysis warm while off, with exact PCM bypass once the fade ends.
-+      state->wet += direct ? -state->wet_step : state->wet_step;
-+      state->wet = fmaxf(0.0f, fminf(1.0f, state->wet));
-+      if (state->wet == 0.0f)
-+	continue;
-+      out_left = surround_pcm16(left + state->wet * (rear_left - left));
-+      out_right = surround_pcm16(right + state->wet * (rear_right - right));
 +
 +      buf[i] = (uint8_t)((uint16_t)(int16_t)out_left & 0xff);
 +      buf[i + 1] = (uint8_t)((uint16_t)(int16_t)out_left >> 8);
@@ -1181,7 +1304,7 @@ index 4290b75..86d514e 100644
  {
    struct airplay_master_session *ams;
    uint64_t buffer_duration_ms;
-@@ -1156,7 +1671,8 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+@@ -1156,7 +1794,8 @@ master_session_make(struct media_quality *quality, bool use_ptp)
    // First check if we already have a suitable session
    for (ams = airplay_master_sessions; ams; ams = ams->next)
      {
@@ -1191,7 +1314,7 @@ index 4290b75..86d514e 100644
  	return ams;
      }
  
-@@ -1202,9 +1718,19 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+@@ -1202,9 +1841,24 @@ master_session_make(struct media_quality *quality, bool use_ptp)
  
    ams->quality = *quality;
    ams->use_ptp = use_ptp;
@@ -1209,10 +1332,15 @@ index 4290b75..86d514e 100644
 +      goto error;
 +    }
 +  ams->output_buffer_samples = (buffer_duration_ms - AIRPLAY_SCHED_LATENCY_MS) * quality->sample_rate / 1000;
++  // The channel mix hands every stereo stream over one analysis window late.
++  // Have the receiver play that much sooner: Surround costs no delay, lip sync
++  // does not depend on it, and these speakers stay in step with AirPlay 1 ones.
++  if (quality->channels == 2 && quality->bits_per_sample == 16 && ams->output_buffer_samples > REAR_FFT_FRAMES)
++    ams->output_buffer_samples -= REAR_FFT_FRAMES;
  
    CHECK_NULL(L_AIRPLAY, ams->rawbuf = malloc(ams->rawbuf_size));
    CHECK_NULL(L_AIRPLAY, ams->input_buffer = evbuffer_new());
-@@ -1273,7 +1799,32 @@ session_cleanup(struct airplay_session *session)
+@@ -1273,7 +1927,32 @@ session_cleanup(struct airplay_session *session)
  	; /* EMPTY */
  
        if (!s)
@@ -1246,7 +1374,7 @@ index 4290b75..86d514e 100644
        else
  	s->next = session->next;
      }
-@@ -1295,11 +1846,37 @@ session_failure(struct airplay_session *session)
+@@ -1295,11 +1974,37 @@ session_failure(struct airplay_session *session)
    session_cleanup(session);
  }
  
@@ -1284,7 +1412,7 @@ index 4290b75..86d514e 100644
    DPRINTF(E_DBG, L_AIRPLAY, "Cleaning up failed session (deferred) on device '%s'\n", session->devname);
    session_failure(session);
  }
-@@ -1309,6 +1886,7 @@ deferred_session_failure(struct airplay_session *session)
+@@ -1309,6 +2014,7 @@ deferred_session_failure(struct airplay_session *session)
  {
    struct timeval tv;
  
@@ -1292,7 +1420,7 @@ index 4290b75..86d514e 100644
    if (session->state != AIRPLAY_STATE_AUTH)
      session->state = AIRPLAY_STATE_FAILED;
  
-@@ -1316,6 +1894,23 @@ deferred_session_failure(struct airplay_session *session)
+@@ -1316,6 +2022,23 @@ deferred_session_failure(struct airplay_session *session)
    evtimer_add(session->deferredev, &tv);
  }
  
@@ -1316,7 +1444,7 @@ index 4290b75..86d514e 100644
  static void
  rtsp_close_cb(struct evrtsp_connection *evcon, void *arg)
  {
-@@ -1624,7 +2219,7 @@ session_make(struct output_device *device, int callback_id)
+@@ -1624,7 +2347,7 @@ session_make(struct output_device *device, int callback_id)
  	goto error;
      }
  
@@ -1325,7 +1453,7 @@ index 4290b75..86d514e 100644
    if (!session->master_session)
      {
        DPRINTF(E_LOG, L_AIRPLAY, "Could not attach a master session for device '%s'\n", device->name);
-@@ -1752,6 +2347,12 @@ airplay_metadata_keep_alive_send(struct airplay_session *session)
+@@ -1752,6 +2475,12 @@ airplay_metadata_keep_alive_send(struct airplay_session *session)
    sequence_start(AIRPLAY_SEQ_FEEDBACK, session, NULL, "keep_alive");
  }
  
@@ -1338,7 +1466,7 @@ index 4290b75..86d514e 100644
  static void
  airplay_metadata_send(struct output_metadata *metadata)
  {
-@@ -1810,10 +2411,10 @@ airplay_volume_from_pct(int volume, const char *name)
+@@ -1810,10 +2539,10 @@ airplay_volume_from_pct(int volume, const char *name)
    max_volume = volume_max_get(name);
  
    /* RAOP volume
@@ -1352,7 +1480,7 @@ index 4290b75..86d514e 100644
      airplay_volume = -30.0 + ((float)max_volume * (float)volume * 30.0) / (100.0 * AIRPLAY_CONFIG_MAX_VOLUME);
    else
      airplay_volume = -144.0;
-@@ -1824,50 +2425,30 @@ airplay_volume_from_pct(int volume, const char *name)
+@@ -1824,50 +2553,30 @@ airplay_volume_from_pct(int volume, const char *name)
  static int
  airplay_volume_to_pct(struct output_device *device, const char *volstr)
  {
@@ -1363,14 +1491,14 @@ index 4290b75..86d514e 100644
 -  int max_volume;
 -
 -  airplay_volume = atof(volstr);
-+  int max_volume = volume_max_get(device->name);
- 
+-
 -  if ((airplay_volume == 0.0 && volstr[0] != '0') || airplay_volume > 0.0)
 -    {
 -      DPRINTF(E_LOG, L_AIRPLAY, "AirPlay device volume is invalid: '%s'\n", volstr);
 -      return -1;
 -    }
--
++  int max_volume = volume_max_get(device->name);
+ 
 -  if (airplay_volume <= -30.0)
 -    {
 -      return 0; // -144.0 is muted
@@ -1422,7 +1550,7 @@ index 4290b75..86d514e 100644
  }
  
  /* Volume in [0 - 100] */
-@@ -1957,6 +2538,7 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1957,6 +2666,7 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
    size_t buf_len;
    ssize_t sent;
    int ret;
@@ -1430,7 +1558,7 @@ index 4290b75..86d514e 100644
  
    if (!session)
      return -1;
-@@ -1968,6 +2550,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1968,6 +2678,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
  	return -1;
  
        sent = send(session->server_fd, buf, buf_len, 0);
@@ -1439,7 +1567,7 @@ index 4290b75..86d514e 100644
        free(buf);
      }
    else
-@@ -1975,11 +2559,42 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1975,11 +2687,42 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
        buf = pkt->data;
        buf_len = pkt->data_len;
        sent = send(session->server_fd, buf, buf_len, 0);
@@ -1483,7 +1611,7 @@ index 4290b75..86d514e 100644
  
        // Can't free it right away, it would make the ->next in the calling
        // master_session and session loops invalid
-@@ -1988,10 +2603,46 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1988,10 +2731,46 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
      }
    else if (sent != buf_len)
      {
@@ -1530,7 +1658,7 @@ index 4290b75..86d514e 100644
  /*
    DPRINTF(E_DBG, L_AIRPLAY, "RTP PACKET seqnum %u, rtptime %u, payload 0x%x, pktbuf_s %zu\n",
      session->master_session->rtp_session->seqnum,
-@@ -2038,43 +2689,142 @@ control_packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -2038,43 +2817,142 @@ control_packet_send(struct airplay_session *session, struct rtp_packet *pkt)
  static void
  packets_resend(struct airplay_session *session, uint16_t seqnum, int len)
  {
@@ -1558,7 +1686,8 @@ index 4290b75..86d514e 100644
 +    return;
 +  if (len > AIRPLAY_RESEND_MAX_LEN)
 +    len = AIRPLAY_RESEND_MAX_LEN;
-+
+ 
+-  rtp_session = session->master_session->rtp_session;
 +  clock_gettime(CLOCK_MONOTONIC, &now);
 +
 +  // Refill retransmit token bucket.
@@ -1579,8 +1708,7 @@ index 4290b75..86d514e 100644
 +	  session->resend_tokens_ts = now;
 +	}
 +    }
- 
--  rtp_session = session->master_session->rtp_session;
++
 +  // Duplicate / overlapping request within the dedup window — Bluesound will
 +  // re-ask when a resend is still in flight; honouring every copy doubles
 +  // UDP load on the live audio path.
@@ -1691,7 +1819,7 @@ index 4290b75..86d514e 100644
  }
  
  static int
-@@ -2162,6 +2912,10 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2162,6 +3040,10 @@ packets_sync_send(struct airplay_master_session *ams)
    struct airplay_session *session;
    struct timespec ts;
    bool is_sync_time;
@@ -1702,7 +1830,7 @@ index 4290b75..86d514e 100644
  
    // Check if it is time send a sync packet to sessions that are already running
    is_sync_time = rtp_sync_is_time(ams->rtp_session);
-@@ -2177,6 +2931,24 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2177,6 +3059,24 @@ packets_sync_send(struct airplay_master_session *ams)
        cur_stamp = ams->cur_stamp;
  
        // Apply user configured offset
@@ -1727,7 +1855,7 @@ index 4290b75..86d514e 100644
        cur_stamp.pos -= session->offset_samples;
  
        // A device has joined and should get an init sync packet
-@@ -2193,6 +2965,43 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2193,6 +3093,43 @@ packets_sync_send(struct airplay_master_session *ams)
  	{
  	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x80);
  	  control_packet_send(session, sync_pkt);
@@ -1771,7 +1899,7 @@ index 4290b75..86d514e 100644
  	}
      }
  }
-@@ -3035,6 +3844,26 @@ response_handler_record(struct evrtsp_request *req, struct airplay_session *sess
+@@ -3035,6 +3972,26 @@ response_handler_record(struct evrtsp_request *req, struct airplay_session *sess
    return AIRPLAY_SEQ_CONTINUE;
  }
  
@@ -1798,7 +1926,7 @@ index 4290b75..86d514e 100644
  static enum airplay_seq_type
  response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session *session)
  {
-@@ -3097,6 +3926,9 @@ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session
+@@ -3097,6 +4054,9 @@ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session
        goto error;
      }
  
@@ -1808,7 +1936,7 @@ index 4290b75..86d514e 100644
    session->state = AIRPLAY_STATE_SETUP;
  
    plist_free(response);
-@@ -3623,14 +4455,14 @@ static struct airplay_seq_definition airplay_seq_definition[] =
+@@ -3623,14 +4583,14 @@ static struct airplay_seq_definition airplay_seq_definition[] =
    { AIRPLAY_SEQ_STOP, session_success, session_failure },
    { AIRPLAY_SEQ_FAILURE, session_success, session_failure},
    { AIRPLAY_SEQ_PIN_START, session_success, session_failure },
@@ -1825,7 +1953,7 @@ index 4290b75..86d514e 100644
  };
  
  // The size of the second array dimension MUST at least be the size of largest
-@@ -3669,7 +4501,7 @@ static struct airplay_seq_request airplay_seq_request[][7] =
+@@ -3669,7 +4629,7 @@ static struct airplay_seq_request airplay_seq_request[][7] =
      { AIRPLAY_SEQ_PIN_START, "PIN start", EVRTSP_REQ_POST, payload_make_pin_start, response_handler_pin_start, NULL, "/pair-pin-start", false },
    },
    {
@@ -1834,7 +1962,7 @@ index 4290b75..86d514e 100644
    },
    {
      { AIRPLAY_SEQ_SEND_TEXT, "SET_PARAMETER (text)", EVRTSP_REQ_SET_PARAMETER, payload_make_send_text, NULL, "application/x-dmap-tagged", NULL, true },
-@@ -3816,7 +4648,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
+@@ -3816,7 +4776,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
  
    ret = evrtsp_make_request(session->ctrl, req, cur_request->rtsp_type, uri);
    if (ret < 0)
@@ -1849,7 +1977,7 @@ index 4290b75..86d514e 100644
  
    evrtsp_connection_set_closecb(session->ctrl, NULL, NULL);
  
-@@ -3830,11 +4668,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
+@@ -3830,11 +4796,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
    if (req)
      evrtsp_request_free(req);
  
@@ -1868,7 +1996,7 @@ index 4290b75..86d514e 100644
  
    free(seq_ctx);
  }
-@@ -4257,6 +5097,7 @@ airplay_write(struct output_buffer *obuf)
+@@ -4257,6 +5225,7 @@ airplay_write(struct output_buffer *obuf)
  	  while (evbuffer_get_length(ams->input_buffer) >= ams->rawbuf_size)
  	    {
  	      evbuffer_remove(ams->input_buffer, ams->rawbuf, ams->rawbuf_size);
@@ -1876,7 +2004,7 @@ index 4290b75..86d514e 100644
  	      ams->input_buffer_samples -= ams->samples_per_packet;
  
  	      packets_send(ams);
-@@ -4276,6 +5117,7 @@ airplay_write(struct output_buffer *obuf)
+@@ -4276,6 +5245,7 @@ airplay_write(struct output_buffer *obuf)
  	evtimer_add(keep_alive_timer, &keep_alive_tv);
  
        session->state = AIRPLAY_STATE_STREAMING;

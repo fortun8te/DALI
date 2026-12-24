@@ -4,39 +4,16 @@ import Foundation
 // MARK: - SpeakerTestSignal
 
 struct SpeakerTestSignal {
-    enum Output: Equatable, Sendable { case silence, left, right, circle }
-    static let circleSeconds = 5.0, level = 0.1, rampFrames = 220.0
+    enum Output: Equatable, Sendable { case silence, left, right, both }
+    static let circleSeconds = 6.0, level = 0.1, rampFrames = 220.0
 
     private var seed: UInt32 = 0x7F4A7C15
-    private var low = 0.0, mid = 0.0, circleFrame = 0.0, quadratureDelay = 0.0, circleGain = 0.0
+    private var low = 0.0, mid = 0.0
     private var gain = (left: 0.0, right: 0.0)
-    private var inPhase = HilbertPath([0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737])
-    private var quadrature = HilbertPath([0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278])
-
-    private struct HilbertPath {
-        var stages: [(a: Double, x1: Double, x2: Double, y1: Double, y2: Double)]
-        init(_ c: [Double]) { stages = c.map { ($0 * $0, 0, 0, 0, 0) } }
-        mutating func process(_ input: Double) -> Double {
-            var x = input
-            for i in stages.indices {
-                let y = stages[i].a * (x + stages[i].y2) - stages[i].x2
-                stages[i].x2 = stages[i].x1; stages[i].x1 = x; stages[i].y2 = stages[i].y1; stages[i].y1 = y; x = y
-            }
-            return x
-        }
-    }
-
-    private mutating func circleSample(_ noise: Double) -> (left: Double, right: Double) {
-        let angle = 2 * Double.pi * circleFrame / (Self.circleSeconds * 44_100)
-        circleFrame = (circleFrame + 1).truncatingRemainder(dividingBy: Self.circleSeconds * 44_100)
-        let i = inPhase.process(noise), q = quadratureDelay
-        quadratureDelay = quadrature.process(noise)
-        let balance = (sin(angle) + 1) * Double.pi / 4, phase = (1 - cos(angle)) * Double.pi / 2, root2 = 2.0.squareRoot()
-        return (cos(balance) * i * root2, sin(balance) * (cos(phase) * i + sin(phase) * q) * root2)
-    }
 
     mutating func write(_ output: Output, into data: inout Data) {
-        let wanted = (left: output == .left ? 1.0 : 0.0, right: output == .right ? 1.0 : 0.0), step = 1.0 / Self.rampFrames
+        let wanted = (left: output == .left || output == .both ? 1.0 : 0.0,
+                      right: output == .right || output == .both ? 1.0 : 0.0), step = 1.0 / Self.rampFrames
         data.withUnsafeMutableBytes { raw in
             let samples = raw.bindMemory(to: Int16.self)
             var frame = 0
@@ -45,16 +22,42 @@ struct SpeakerTestSignal {
                 let white = Double(seed) / Double(UInt32.max) * 2 - 1
                 low += 0.03 * (white - low); mid += 0.25 * (white - mid)
                 let noise = (2.4 * low + 0.9 * mid + 0.22 * white) * Self.level / 0.32
-                circleGain += max(-step, min(step, (output == .circle ? 1.0 : 0.0) - circleGain))
                 gain.left += max(-step, min(step, wanted.left - gain.left))
                 gain.right += max(-step, min(step, wanted.right - gain.right))
-                var l = noise * gain.left, r = noise * gain.right
-                if output == .circle || circleGain > 0 {
-                    let p = circleSample(noise)
-                    l += p.left * circleGain; r += p.right * circleGain
-                }
-                samples[frame] = Int16(max(-32768, min(32767, (l * 32768).rounded())))
-                samples[frame + 1] = Int16(max(-32768, min(32767, (r * 32768).rounded())))
+                samples[frame] = Int16(max(-32768, min(32767, (noise * gain.left * 32768).rounded())))
+                samples[frame + 1] = Int16(max(-32768, min(32767, (noise * gain.right * 32768).rounded())))
+                frame += 2
+            }
+        }
+    }
+}
+
+// MARK: - StereoFader
+
+/// Left to right for the speaker test. The middle is the sound as it came in, bit for
+/// bit; moving to one side only turns the other side down.
+struct StereoFader {
+    /// The whole way across takes 50 ms, so dragging never crackles.
+    private static let step = 1 / (0.05 * 44_100)
+    private var left = 1.0, right = 1.0
+
+    /// What each end keeps at `position`, from -1 (all the way to the first) to 1.
+    static func levels(_ position: Double) -> (first: Double, second: Double) {
+        let p = position.isFinite ? min(max(position, -1), 1) : 0
+        return (min(1, 1 - p), min(1, 1 + p))
+    }
+
+    mutating func apply(_ position: Double, to data: inout Data) {
+        let wanted = Self.levels(position)
+        if wanted.first == 1, wanted.second == 1, left == 1, right == 1 { return }
+        data.withUnsafeMutableBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            var frame = 0
+            while frame + 1 < samples.count {
+                left += max(-Self.step, min(Self.step, wanted.first - left))
+                right += max(-Self.step, min(Self.step, wanted.second - right))
+                samples[frame] = Int16((Double(samples[frame]) * left).rounded())
+                samples[frame + 1] = Int16((Double(samples[frame + 1]) * right).rounded())
                 frame += 2
             }
         }

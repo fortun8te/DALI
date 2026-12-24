@@ -80,7 +80,7 @@ final class DALIStore {
             try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
             guard !Task.isCancelled, self.phase == .starting,
                   self.streamGeneration == generation else { return }
-            self.abortWithError("The room is taking too long to connect. Press Play to retry.",
+            self.abortWithError("The room is taking too long to connect.",
                                 event: "start_timeout")
         }
     }
@@ -97,8 +97,9 @@ final class DALIStore {
     }
     var speakers: [RoomSpeaker] = []
     var browserExtensionVersion: String?
+    /// Other rooms that turned DALI away. Cleared when they are tried again.
+    var refusedRooms: Set<String> = []
 
-    var extrasExpanded = false
 
     enum AudioSource: Equatable {
         case system
@@ -153,21 +154,27 @@ final class DALIStore {
     }
 
     var systemVolume: Double = 0.5 {
-        didSet {
-            if backendEnabled, oldValue != systemVolume {
-            }
-            scheduleVolumePush()
-        }
+        didSet { scheduleVolumePush(masterChanged: oldValue != systemVolume) }
     }
 
-    var audioLevel: Double = 0
-    var bassLevel: Double = 0
-    var trebleLevel: Double = 0
-    var midLevel: Double = 0
-    var spectrum: [Float] = []
+    // The two canvases sample these on their own display timelines. Publishing
+    // each band to SwiftUI as well would invalidate views between frames.
+    @ObservationIgnored var audioLevel: Double = 0
+    @ObservationIgnored var bassLevel: Double = 0
+    @ObservationIgnored var trebleLevel: Double = 0
+    @ObservationIgnored var midLevel: Double = 0
+    @ObservationIgnored var spectrum: [Float] = []
     var roomCanvasVisible = true {
-        didSet { capture.setVisualizationEnabled(roomCanvasVisible) }
+        didSet { capture.setVisualizationEnabled(visualsVisible) }
     }
+    /// The menu bar panel is open. It shows the same living glow, so the
+    /// level path has to run for it even when the main window is closed.
+    var menuPanelVisible = false {
+        didSet { capture.setVisualizationEnabled(visualsVisible) }
+    }
+    var visualsVisible: Bool { roomCanvasVisible || menuPanelVisible }
+    /// Nothing has been audible for a while: the visuals settle and stop drawing.
+    var roomIsQuiet = false
     var beatCount: Int = 0
     var beatPlayedAt: Date?
 
@@ -246,6 +253,7 @@ final class DALIStore {
         case idle
         case starting
         case live
+        case paused
         case catchingUp
         case muted
         case speakerOut
@@ -254,6 +262,7 @@ final class DALIStore {
         var pillLabel: String {
             switch self {
             case .live: return "LIVE"
+            case .paused: return "PAUSED"
             case .muted: return "MUTED"
             case .catchingUp: return "CATCHING UP"
             case .speakerOut: return "SPEAKER OUT"
@@ -265,6 +274,7 @@ final class DALIStore {
         var menuLabel: String {
             switch self {
             case .live: return "Playing in the room"
+            case .paused: return "Playback paused"
             case .muted: return "Room muted"
             case .catchingUp: return "Getting a speaker back…"
             case .speakerOut: return "A speaker dropped out"
@@ -296,6 +306,7 @@ final class DALIStore {
             }
             let enabled = speakers.filter(\.enabled)
             if enabled.isEmpty { return .error("Choose a speaker in Room settings") }
+            if playerMode && !isPlaying { return .paused }
             let volume = roomVolumePlan
             if volume.pcmGain == 0 || volume.hardware.values.allSatisfy({ $0 == 0 }) { return .muted }
             if enabled.contains(where: { !$0.available }) { return .speakerOut }
@@ -343,8 +354,15 @@ final class DALIStore {
     var lastNetworkChangeAt = Date.distantPast
     var networkSettleTask: Task<Void, Never>?
     var lastSentOffset: [String: Int] = [:]
-    var circleStartedAt: Date?
-    var speakerTestCorner: SpeakerCorner?
+    var circleRunning = false
+    /// When the first sound of the circle reaches the room.
+    var circleHeardAt: Date?
+    @ObservationIgnored var circleReturnsTo: RoomFader.Sound?
+    /// Speaker test faders. Nil means the room plays as you set it; never saved.
+    var roomFader: RoomFader?
+    /// The single speaker on its way, while the sound for it is still travelling.
+    var nextCorner: SpeakerCorner?
+    @ObservationIgnored var cornerTask: Task<Void, Never>?
     var speakerTestPair: RoomSpeaker.Kind?
     var speakerTestTask: Task<Void, Never>?
     var engineChannelMix: [String: Int] = [:]
@@ -385,6 +403,7 @@ final class DALIStore {
     var lastProgressMs: Int?     // OwnTone playback clock at the previous health poll
     var progressStallStrikes = 0 // consecutive polls where the clock did NOT advance while we intend to play
     var readyStrikes: [String: Int] = [:]
+    @ObservationIgnored var volumePushDeadline = ContinuousClock.now
     var volumePushTask: Task<Void, Never>?
     var lastVolumePush = ContinuousClock.now - .seconds(1)
     var fading = false
@@ -394,19 +413,9 @@ final class DALIStore {
 
     @ObservationIgnored var audioFirstUntil = ContinuousClock.now
     @ObservationIgnored var engineRearDirect: Bool?
-    @ObservationIgnored lazy var volumeController = RoomVolumeCoordinator(write: injectedVolumeWrite ?? { [weak self, api] id, value in
-        let began = DispatchTime.now().uptimeNanoseconds
-        let result = await api.setVolumeConfirmed(outputID: id, volume: value)
-        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
-        let label: String
-        switch result {
-        case .applied: label = "applied"
-        case .superseded: label = "superseded"
-        case .unknown: label = "unknown"
-        }
-        Task { @MainActor [weak self] in
-        }
-        switch result {
+    @ObservationIgnored var engineCircle = false
+    @ObservationIgnored lazy var volumeController = RoomVolumeCoordinator(write: injectedVolumeWrite ?? { [api] id, value in
+        switch await api.setVolumeConfirmed(outputID: id, volume: value) {
         case .applied: return .applied
         case .superseded: return .superseded
         case .unknown: return .unknown
@@ -428,7 +437,8 @@ final class DALIStore {
     var surround: Bool {
         didSet {
             guard surround != oldValue else { return }
-            cancelSpeakerTest()
+            // The faders stay up: hearing Surround go on and off at the back is what they are for.
+            if !isFaderTesting { cancelSpeakerTest() }
             preferences.set(surround, forKey: "dali.surround")
             guard backendEnabled else { return }
             Task { await ensureChannelMix() }
@@ -666,6 +676,7 @@ final class DALIStore {
             self?.dlog("source digital silence \(silent ? "began" : "ended") — keepalive only; speaker volume unchanged")
         }
         syncBeacon.start()
+        CallRouter.shared.start(self)
         systemVolume = 0
         desiredSystemVolume = 0
         volumeObserver.start(onChange: { @Sendable [weak self] new, prev in
@@ -728,6 +739,16 @@ final class DALIStore {
 
     func startSysVolRamp() {
         systemVolume = desiredSystemVolume
+    }
+
+    /// Menu bar volume slider: writes the Mac output volume, which is the
+    /// room master in mirror mode. The observer callback then confirms the
+    /// value back into `desiredSystemVolume`/`systemVolume`.
+    func setSystemVolume(_ v: Double) {
+        guard v.isFinite else { return }
+        let clamped = min(max(v, 0), 1)
+        desiredSystemVolume = clamped
+        volumeObserver.setVolume(clamped)
         scheduleVolumePush()
     }
 
@@ -926,9 +947,8 @@ final class DALIStore {
     }
 
     static func surroundPlaysPlainSong(speakers: [RoomSpeaker], surround: Bool, streaming: Bool,
-                                       circleRunning: Bool, testingPair: Bool) -> Bool {
-        if circleRunning { return false }
-        if !surround || testingPair { return true }
+                                       testSound: Bool) -> Bool {
+        if !surround || testSound { return true }
         guard streaming else { return false }
         func playing(_ kind: RoomSpeaker.Kind) -> Bool {
             speakers.contains { $0.kind == kind && $0.enabled && ($0.health == .live || $0.health == .trouble) }
@@ -961,8 +981,8 @@ final class DALIStore {
             }
             let direct = Self.surroundPlaysPlainSong(speakers: speakers, surround: surround,
                                                      streaming: phase == .streaming,
-                                                     circleRunning: circleStartedAt != nil,
-                                                     testingPair: speakerTestPair != nil)
+                                                     testSound: isTestSoundPlaying)
+            if engineCircle, !circleRunning { await setEngineCircle(false) }
             if engineRearDirect != direct, let id = speakers.first(where: \.available)?.id {
                 do {
                     try await api.setRearDirect(direct, outputID: id)
@@ -979,13 +999,22 @@ final class DALIStore {
 
     // MARK: speaker toggles
 
-    func toggle(_ speaker: RoomSpeaker) {
-        guard let idx = speakers.firstIndex(where: { $0.id == speaker.id }) else { return }
-        let enabling = !speakers[idx].enabled
-        guard !enabling || speaker.available else { return }
-        guard phase != .starting else { return }
-        if !enabling && speaker.available
-            && speakers.filter({ $0.enabled && $0.available }).count <= 1 && phase.isOn { return }
+    func toggleBlockReason(for speaker: RoomSpeaker) -> String? {
+        if phase == .starting { return "Wait for the room to connect" }
+        if !speaker.available && !speaker.enabled { return "\(speaker.name) is unavailable" }
+        if phase.isOn && speaker.available && speaker.enabled &&
+            !speakers.contains(where: { $0.id != speaker.id && $0.enabled && $0.available }) {
+            return "Stop the room to switch off the last speaker"
+        }
+        return nil
+    }
+
+    func toggle(_ requested: RoomSpeaker) {
+        guard let idx = speakers.firstIndex(where: { $0.id == requested.id }) else { return }
+        let speaker = speakers[idx]
+        guard toggleBlockReason(for: speaker) == nil else { return }
+        let enabling = !speaker.enabled
+        refusedRooms.remove(speaker.name)
         let alreadyJoined = sessionMembership.contains(name: speaker.name, enabled: false,
                                                        primary: speaker.kind != .extra)
         speakers[idx].enabled = enabling
@@ -1027,8 +1056,14 @@ final class DALIStore {
                 } catch {
                     guard streamIsCurrent(generation),
                           let current = speakers.firstIndex(where: { $0.id == sp.id }) else { return }
-                    speakers[current].health = speakers[current].enabled ? .trouble : .off
                     dlog("Could not join \(sp.name): \(error)")
+                    if sp.kind == .extra, error is BeamAPIError {
+                        // It answered no, and will again. Say so instead of retrying forever.
+                        refusedRooms.insert(sp.name)
+                        speakers[current].enabled = false
+                        speakers[current].health = .off
+                        preferences.set(false, forKey: "dali.on.\(sp.name)")
+                    } else { speakers[current].health = speakers[current].enabled ? .trouble : .off }
                 }
             }
         } else {

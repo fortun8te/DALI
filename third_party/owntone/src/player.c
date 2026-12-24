@@ -174,6 +174,7 @@ struct speaker_attr_param
   int offset_ms;
   int channel_mix;
   bool rear_direct;
+  bool test_circle;
 
   int audio_fd;
   int metadata_fd;
@@ -3433,6 +3434,17 @@ rear_direct_set(void *arg, int *retval)
   return COMMAND_END;
 }
 
+// Between two writes, so the front and back streams start on the same sample.
+static enum command_state
+test_circle_set(void *arg, int *retval)
+{
+  struct speaker_attr_param *param = arg;
+
+  outputs_test_circle = param->test_circle;
+  *retval = 0;
+  return COMMAND_END;
+}
+
 static enum command_state
 speaker_channel_mix_set(void *arg, int *retval)
 {
@@ -4217,6 +4229,16 @@ player_rear_direct_set(bool direct)
   param.rear_direct = direct;
 
   return commands_exec_sync(cmdbase, rear_direct_set, NULL, &param);
+}
+
+int
+player_test_circle_set(bool on)
+{
+  struct speaker_attr_param param;
+
+  param.test_circle = on;
+
+  return commands_exec_sync(cmdbase, test_circle_set, NULL, &param);
 }
 
 int

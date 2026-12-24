@@ -307,9 +307,11 @@ struct StatusDot: View {
 
     var body: some View {
         let color: Color = tone == .live ? .accentBlue : tone == .trouble ? .amber : .paper38
-        Circle().fill(color).frame(width: 6, height: 6).opacity(dim ? 0.4 : 1)
+        Circle().fill(color).frame(width: 6, height: 6)
+            .shadow(color: tone == .idle ? .clear : color.opacity(0.52), radius: 3)
+            .opacity(dim ? 0.4 : 1)
             .animation(Motion.fade, value: tone)
-            .onChange(of: pulsing, initial: true) { _, now in
+            .onChange(of: pulsing && !reduceMotion, initial: true) { _, now in
                 withAnimation(now && !reduceMotion ? Motion.pulse : Motion.fade) { dim = now && !reduceMotion }
             }
             .accessibilityHidden(true)
@@ -320,50 +322,96 @@ struct DALISlider: View {
     @Binding var value: Double
     var live = false
     var enabled = true
-    @State private var grab: Double?
+    var onCommit: () -> Void = {}
+    var spokenValue: String? = nil
+    /// Fills from the middle, for a control that rests at the centre.
+    var centered = false
+    @GestureState private var grab: CGFloat?
+    @FocusState private var focused: Bool
     @State private var hovering = false
+    @Environment(\.isEnabled) private var environmentEnabled
+    @Environment(\.appearsActive) private var appearsActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     private let knob: CGFloat = 14
+    private var active: Bool { enabled && environmentEnabled }
+    private var tracking: Bool { active && (grab != nil || hovering || (focused && appearsActive)) }
+
+    static func position(_ value: Double, width: CGFloat, knob: CGFloat) -> CGFloat {
+        CGFloat(min(max(value.isFinite ? value : 0, 0), 100) / 100) * max(0, width - knob)
+    }
+
+    static func dragValue(at x: CGFloat, offset: CGFloat, width: CGFloat, knob: CGFloat) -> Double? {
+        guard x.isFinite, offset.isFinite, width.isFinite, width > knob else { return nil }
+        return 100 * Double(min(max((x + offset - knob / 2) / (width - knob), 0), 1))
+    }
+
+    private func step(_ delta: Double) -> KeyPress.Result {
+        guard active else { return .ignored }
+        value = min(100, max(0, value + delta))
+        onCommit()
+        return .handled
+    }
 
     var body: some View {
-        let fill: Color = !enabled ? .paper38 : (live ? .paper.opacity(0.62) : .paper)
+        let fill: Color = !active ? .paper38 : (live ? .bloomHighlight : .paper)
         GeometryReader { geo in
-            let travel = max(geo.size.width - knob, 1)
-            let x = CGFloat(min(max(value, 0), 100) / 100) * travel
+            let width = geo.size.width
+            let x = Self.position(value, width: width, knob: knob)
+            let center = x + knob / 2
+            let height: CGFloat = tracking && !reduceMotion ? 5 : 4
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.16)).frame(height: 4)
-                Capsule().fill(fill).frame(width: x + knob / 2, height: 4)
-                Circle().fill(Color.white.opacity(enabled ? 1 : 0.45)).frame(width: knob, height: knob)
-                    .shadow(color: .black.opacity(0.35), radius: grab != nil ? 4 : 2, y: 1)
-                    .scaleEffect(reduceMotion || !enabled ? 1 : (grab != nil ? 1.16 : (hovering ? 1.07 : 1)))
+                Capsule().fill(Color.white.opacity(contrast == .increased ? 0.36 : 0.18)).frame(height: height)
+                Capsule().fill(fill.opacity(tracking || !live ? 1 : 0.86))
+                    .frame(width: centered ? abs(center - width / 2) : center, height: height)
+                    .offset(x: centered ? min(center, width / 2) : 0)
+                Circle().fill(Color.white.opacity(active ? 1 : 0.45))
+                    .frame(width: knob, height: knob)
+                    .shadow(color: .black.opacity(0.38), radius: 2, y: 1)
+                    .overlay {
+                        if focused && active && appearsActive {
+                            Circle().strokeBorder(Color.bloomHighlight, lineWidth: 1.5).padding(-3)
+                        }
+                    }
+                    .scaleEffect(reduceMotion || !active ? 1 : (grab != nil ? 1.13 : (hovering ? 1.06 : 1)))
                     .offset(x: x)
             }
-            .frame(height: geo.size.height).contentShape(Rectangle())
+            .frame(width: width, height: geo.size.height, alignment: .leading)
+            .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { g in
-                    guard enabled else { return }
-                    if grab == nil {
-                        let c = x + knob / 2
-                        grab = abs(g.startLocation.x - c) <= knob ? Double(c - g.startLocation.x) : .nan
-                    }
-                    let off = grab.flatMap { $0.isNaN ? nil : $0 } ?? 0
-                    value = Double(min(max((g.location.x + off - knob / 2) / travel, 0), 1)) * 100
+                .updating($grab) { g, offset, _ in
+                    guard active, offset == nil else { return }
+                    let delta = center - g.startLocation.x
+                    offset = abs(delta) <= knob / 2 + 3 ? delta : 0
                 }
-                .onEnded { _ in grab = nil })
+                .onChanged { g in
+                    guard active else { return }
+                    let delta = center - g.startLocation.x
+                    let offset = grab ?? (abs(delta) <= knob / 2 + 3 ? delta : 0)
+                    if let next = Self.dragValue(at: g.location.x, offset: offset, width: width, knob: knob) {
+                        value = next
+                    }
+                }
+                .onEnded { _ in if active { onCommit() } })
             .onHover { hovering = $0 }
-            .animation(Motion.grab, value: grab != nil)
-            .animation(Motion.fade, value: hovering)
+            .animation(Motion.respecting(reduceMotion, Motion.grab), value: grab != nil)
+            .animation(Motion.respecting(reduceMotion, Motion.fade), value: hovering)
         }
-        .frame(height: 20).animation(Motion.fade, value: live).animation(Motion.fade, value: enabled)
-        .accessibilityElement(children: .ignore)
-        .accessibilityValue("\(safeInt(value.rounded())) percent")
-        .accessibilityAdjustableAction { dir in
-            if dir == .increment { value = min(100, value + 5) }
-            else if dir == .decrement { value = max(0, value - 5) }
+        .frame(height: 24).animation(Motion.fade, value: live).animation(Motion.fade, value: active)
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { value }, set: { next in
+                guard active, next.isFinite else { return }
+                value = min(100, max(0, next))
+                onCommit()
+            }), in: 0...100, step: 1)
+            .accessibilityValue(spokenValue ?? "\(safeInt(value.rounded())) percent")
+            .disabled(!active)
         }
-        .focusable(enabled).focusEffectDisabled()
-        .onKeyPress(.leftArrow) { value = max(0, value - 1); return .handled }
-        .onKeyPress(.rightArrow) { value = min(100, value + 1); return .handled }
+        .focusable(active).focused($focused).focusEffectDisabled()
+        .onKeyPress(keys: [.leftArrow, .downArrow, .rightArrow, .upArrow]) { press in
+            step(press.key == .leftArrow || press.key == .downArrow ? -1 : 1)
+        }
+        .disabled(!enabled)
     }
 }
 
@@ -372,15 +420,17 @@ struct SliderRow<Label: View>: View {
     var live = false, enabled = true
     var readout: String
     var labelWidth: CGFloat = 72
+    var title: String
+    var onCommit: () -> Void = {}
     @ViewBuilder var label: () -> Label
 
     var body: some View {
         HStack(spacing: Space.m) {
-            label().frame(width: labelWidth, alignment: .leading)
-            DALISlider(value: $value, live: live, enabled: enabled)
+            label().frame(width: labelWidth, alignment: .leading).accessibilityHidden(true)
+            DALISlider(value: $value, live: live, enabled: enabled, onCommit: onCommit, spokenValue: readout)
+                .accessibilityLabel(title)
             Text(readout).font(.readout).foregroundStyle(enabled ? Color.paper62 : Color.paper38)
-                .contentTransition(.numericText()).animation(Motion.fade, value: readout)
-                .frame(minWidth: 30, alignment: .trailing)
+                .frame(minWidth: 30, alignment: .trailing).accessibilityHidden(true)
         }
     }
 }

@@ -16,6 +16,8 @@ final class SystemVolumeObserver: @unchecked Sendable {
     private var writeScheduled = false
     private var deviceID = AudioObjectID(kAudioObjectUnknown)
     private var lastScalarVolume: Double?
+    private var lastDeviceMute: Bool?
+    private var muteRetry: DispatchWorkItem?
     private var started = false
     private var volumeBlock: Listener!
     private var defaultBlock: Listener!
@@ -64,18 +66,19 @@ final class SystemVolumeObserver: @unchecked Sendable {
     }
 
     private func attachToDefaultDevice() {
+        muteRetry?.cancel(); muteRetry = nil
         Self.detach(from: deviceID, queue: queue, block: volumeBlock)
         var dev = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         var d = Self.defaultAddr()
         let ok = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &d, 0, nil, &size, &dev) == noErr
         let next = ok ? dev : AudioObjectID(kAudioObjectUnknown)
-        if next != deviceID { lastScalarVolume = nil }
+        if next != deviceID { lastScalarVolume = nil; lastDeviceMute = nil }
         deviceID = next
         guard ok, dev != kAudioObjectUnknown else {
             state.lock()
-            let fallback = cachedVolume ?? 0.5, previous = _lastVolume
-            cachedVolume = fallback; _lastVolume = fallback; knownMuted = false
+            let fallback = knownMuted ? 0 : cachedVolume ?? 0.5, previous = _lastVolume
+            cachedVolume = fallback; _lastVolume = fallback
             state.unlock()
             onChange?(fallback, previous)
             return
@@ -134,20 +137,33 @@ final class SystemVolumeObserver: @unchecked Sendable {
         return Double(vol)
     }
 
-    private func readMuted() -> Bool {
+    private func readMuted() -> Bool? {
         var a = Self.muteAddr()
         guard deviceID != kAudioObjectUnknown, AudioObjectHasProperty(deviceID, &a) else { return false }
         var muted: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(deviceID, &a, 0, nil, &size, &muted) == noErr && muted != 0
+        guard AudioObjectGetPropertyData(deviceID, &a, 0, nil, &size, &muted) == noErr else { return nil }
+        return muted != 0
     }
 
-    private func refreshVolume(expectedRevision: UInt64? = nil) {
+    private func refreshVolume(expectedRevision: UInt64? = nil, retries: Int = 3) {
+        muteRetry?.cancel(); muteRetry = nil
+        guard deviceID != kAudioObjectUnknown else { return }
         state.lock()
         let revision = expectedRevision ?? intentRevision
         state.unlock()
         if let volume = readVolume() { lastScalarVolume = volume }
         let volume = lastScalarVolume ?? 0.5
-        let muted = readMuted()
+        // A transient read error is not an unmute. Never borrow another
+        // device's mute state when the output route changes.
+        if let mute = readMuted() {
+            lastDeviceMute = mute
+        } else if retries > 0 {
+            // HAL may not send another change event once the route settles.
+            let retry = DispatchWorkItem { [weak self] in self?.refreshVolume(retries: retries - 1) }
+            muteRetry = retry
+            queue.asyncAfter(deadline: .now() + .milliseconds(250), execute: retry)
+        }
+        let muted = lastDeviceMute ?? true
         state.lock()
         knownMuted = muted
         guard revision == intentRevision, pendingVolume == nil else {

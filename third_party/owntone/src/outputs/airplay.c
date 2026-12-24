@@ -241,48 +241,88 @@ struct airplay_extra
   bool use_ptp;
 };
 
-// DALI: rear surround state (see channel_mix_apply())
+// DALI: surround state (see channel_mix_apply())
 #define REAR_HISTORY_FRAMES 2048
-#define REAR_ALLPASS_FRAMES 1024
+#define REAR_ALLPASS_FRAMES 1536
 #define REAR_FFT_FRAMES 512
 #define REAR_FFT_HOP 128
 #define REAR_FFT_BINS (REAR_FFT_FRAMES / 2 + 1)
-#define REAR_DELAY_MS 12
+#define REAR_DELAY_MS 13
 #define REAR_ALLPASS_GAIN 0.5f
+// What the back does above the bass: direct sound steps back, ambience comes
+// forward, and a slow leveller puts the pair back at the loudness it was set to.
+#define REAR_DIRECT_GAIN 0.60f
+#define REAR_AMBIENCE_GAIN 1.12f
+#define REAR_MAKEUP_MIN 0.71f
+#define REAR_MAKEUP_MAX 1.67f
+#define REAR_MAKEUP_START 1.05f
+// Ambience never comes back more than 3 dB over the recording.
+#define REAR_SPREAD_MAX 1.41f
 
 struct rear_state
 {
+  // The newest REAR_FFT_FRAMES of the song. Doubles as the shared delay line:
+  // the sample about to be overwritten is the one every speaker plays now.
+  float input[2][REAR_FFT_FRAMES];
+  unsigned input_pos;
+  unsigned hop_count;
+  bool idle;
+  float wet;
+  float wet_step;
+
+  // Overlap-add of what is changed relative to the song, and of the ambience.
+  float change[2][REAR_FFT_FRAMES];
+  float ambient[2][REAR_FFT_FRAMES];
+  unsigned output_pos;
+
   float history[2][REAR_HISTORY_FRAMES];
   unsigned pos;
   unsigned delay;
   float allpass[2][2][REAR_ALLPASS_FRAMES];
   unsigned allpass_len[2][2];
   unsigned allpass_pos[2][2];
-  float wet;
-  float wet_step;
-  float input[2][REAR_FFT_FRAMES];
-  float output[2][REAR_FFT_FRAMES];
-  unsigned input_pos;
-  unsigned output_pos;
-  unsigned hop_count;
+
   float window[REAR_FFT_FRAMES];
   float twiddle_re[REAR_FFT_FRAMES / 2];
   float twiddle_im[REAR_FFT_FRAMES / 2];
   uint16_t reversed[REAR_FFT_FRAMES];
+  float above_bass[REAR_FFT_BINS];
+  float loudness[REAR_FFT_BINS];
+
   float power_left[REAR_FFT_BINS];
   float power_right[REAR_FFT_BINS];
   float cross_re[REAR_FFT_BINS];
   float cross_im[REAR_FFT_BINS];
   float ambience[REAR_FFT_BINS];
   float surround[REAR_FFT_BINS];
-  float bass_weight[REAR_FFT_BINS];
   float opposed_pan[REAR_FFT_BINS];
   float spec_re[REAR_FFT_FRAMES];
   float spec_im[REAR_FFT_FRAMES];
+  float amb_re[REAR_FFT_FRAMES];
+  float amb_im[REAR_FFT_FRAMES];
+  float steering;
   float measure_step;
   float mask_step;
+
+  float level_in;
+  float level_out;
+  float level_step;
+  float makeup;
+  float makeup_step;
+
   float rear_peak_gain;
   float rear_peak_release;
+};
+
+// DALI: the speaker test that goes round the room
+#define CIRCLE_SECONDS 6
+// The app asks for two rounds. Past this the circle ends itself, in case the app is gone.
+#define CIRCLE_ROUNDS_MAX 3
+
+struct circle_state
+{
+  uint64_t frame;
+  float blend;
 };
 
 struct airplay_master_session
@@ -293,6 +333,7 @@ struct airplay_master_session
   // DALI: which channel mix this timeline sends (see channel_mix_apply())
   int channel_mix;
   struct rear_state rear;
+  struct circle_state circle;
   uint64_t mix_frames;
   double mix_in[2];
   double mix_out[2];
@@ -1269,13 +1310,14 @@ master_session_cleanup(struct airplay_master_session *ams)
   master_session_free(ams);
 }
 
-// Front and rear use the same short-time analysis and overlap-add latency.
-// The rear adds a short, symmetric delay and decorrelates the two channels.
+// Every stereo stream is delayed by one analysis window, Surround on or off, so
+// all speakers stay in step and the switch never moves the sound in time.
 static void
 rear_state_init(struct rear_state *state, int sample_rate)
 {
   static const float allpass_ms[2][2] = { { 2.3f, 5.9f }, { 3.1f, 7.3f } };
   int rate = sample_rate > 0 ? sample_rate : 44100;
+  float hop = (float)REAR_FFT_HOP / (float)rate;
   unsigned delay = (unsigned)((float)rate * REAR_DELAY_MS / 1000.0f);
   int c;
   int k;
@@ -1284,8 +1326,11 @@ rear_state_init(struct rear_state *state, int sample_rate)
   memset(state, 0, sizeof(*state));
   state->wet = 1.0f;
   state->wet_step = 1.0f / (0.04f * (float)rate);
-  state->measure_step = 1.0f - expf(-(float)REAR_FFT_HOP / (0.030f * (float)rate));
-  state->mask_step = 1.0f - expf(-(float)REAR_FFT_HOP / (0.025f * (float)rate));
+  state->measure_step = 1.0f - expf(-hop / 0.030f);
+  state->mask_step = 1.0f - expf(-hop / 0.025f);
+  state->level_step = 1.0f - expf(-hop / 2.0f);
+  state->makeup = REAR_MAKEUP_START;
+  state->makeup_step = 1.0f - expf(-hop / 3.0f);
   state->rear_peak_gain = 1.0f;
   state->rear_peak_release = 1.0f - expf(-1.0f / (0.080f * (float)rate));
   state->delay = delay < REAR_HISTORY_FRAMES ? delay : REAR_HISTORY_FRAMES - 1;
@@ -1317,8 +1362,12 @@ rear_state_init(struct rear_state *state, int sample_rate)
   for (k = 0; k < REAR_FFT_BINS; k++)
     {
       float hz = (float)k * (float)rate / (float)REAR_FFT_FRAMES;
-      float weight = fminf(1.0f, hz / 250.0f);
-      state->bass_weight[k] = weight * weight * (3.0f - 2.0f * weight);
+      float weight = fmaxf(0.0f, fminf(1.0f, (hz - 120.0f) / 280.0f));
+      float presence = fmaxf(0.0f, fminf(1.0f, (hz - 1000.0f) / 1500.0f));
+
+      state->above_bass[k] = weight * weight * (3.0f - 2.0f * weight);
+      // Close to how loud each band sounds, so the leveller matches loudness.
+      state->loudness[k] = state->above_bass[k] * (1.0f + 1.5f * presence);
     }
 }
 
@@ -1328,13 +1377,12 @@ flush_tiny(float value)
   return (value > -1e-12f && value < 1e-12f) ? 0.0f : value;
 }
 
-// In-place complex FFT of the state's spectrum buffer; `inverse` conjugates the twiddles.
+// In-place complex FFT; `inverse` conjugates the twiddles.
 static void
-rear_fft(struct rear_state *state, bool inverse)
+rear_fft(const struct rear_state *state, float *restrict re, float *restrict im, bool inverse)
 {
-  float *re = state->spec_re;
-  float *im = state->spec_im;
-  unsigned n = REAR_FFT_FRAMES;
+  const unsigned n = REAR_FFT_FRAMES;
+  const float sign = inverse ? -1.0f : 1.0f;
   unsigned i;
   unsigned size;
 
@@ -1354,19 +1402,21 @@ rear_fft(struct rear_state *state, bool inverse)
       unsigned start;
       for (start = 0; start < n; start += size)
 	{
+	  float *ar = re + start;
+	  float *ai = im + start;
+	  float *br = ar + half;
+	  float *bi = ai + half;
 	  unsigned k;
 	  for (k = 0; k < half; k++)
 	    {
 	      float wr = state->twiddle_re[k * step];
-	      float wi = inverse ? -state->twiddle_im[k * step] : state->twiddle_im[k * step];
-	      unsigned a = start + k;
-	      unsigned b = a + half;
-	      float tr = wr * re[b] - wi * im[b];
-	      float ti = wr * im[b] + wi * re[b];
-	      re[b] = re[a] - tr;
-	      im[b] = im[a] - ti;
-	      re[a] += tr;
-	      im[a] += ti;
+	      float wi = sign * state->twiddle_im[k * step];
+	      float tr = wr * br[k] - wi * bi[k];
+	      float ti = wr * bi[k] + wi * br[k];
+	      br[k] = ar[k] - tr;
+	      bi[k] = ai[k] - ti;
+	      ar[k] += tr;
+	      ai[k] += ti;
 	    }
 	}
     }
@@ -1388,6 +1438,35 @@ rear_smooth_mask(const float *mask, unsigned bin)
   return 0.25f * below + 0.5f * mask[bin] + 0.25f * above;
 }
 
+static void
+rear_overlap_add(struct rear_state *state, float out[2][REAR_FFT_FRAMES], const float *re, const float *im)
+{
+  unsigned i;
+
+  for (i = 0; i < REAR_FFT_FRAMES; i++)
+    {
+      unsigned at = (state->output_pos + i) % REAR_FFT_FRAMES;
+      float scale = state->window[i] * 0.5f / (float)REAR_FFT_FRAMES;
+      out[0][at] = flush_tiny(out[0][at] + re[i] * scale);
+      out[1][at] = flush_tiny(out[1][at] + im[i] * scale);
+    }
+}
+
+// Packs the spectra of two real channels into one complex transform.
+static inline void
+rear_pack(float *re, float *im, unsigned k, float lr, float li, float rr, float ri)
+{
+  unsigned m = (REAR_FFT_FRAMES - k) % REAR_FFT_FRAMES;
+
+  re[k] = lr - ri;
+  im[k] = li + rr;
+  if (m != k)
+    {
+      re[m] = lr + ri;
+      im[m] = rr - li;
+    }
+}
+
 // Estimate diffuse energy from complex coherence and phase-encoded surround
 // from negative correlation. A stable interchannel delay stays coherent, even
 // when the real correlation alone would mistake it for ambience.
@@ -1395,6 +1474,11 @@ static void
 rear_process_hop(struct rear_state *state, int mode)
 {
   const unsigned n = REAR_FFT_FRAMES;
+  float step = state->measure_step;
+  float steered = 0.0f;
+  float heard = 0.0f;
+  float loud_in = 0.0f;
+  float loud_out = 0.0f;
   unsigned i;
   unsigned k;
 
@@ -1404,7 +1488,7 @@ rear_process_hop(struct rear_state *state, int mode)
       state->spec_re[i] = state->input[0][at] * state->window[i];
       state->spec_im[i] = state->input[1][at] * state->window[i];
     }
-  rear_fft(state, false);
+  rear_fft(state, state->spec_re, state->spec_im, false);
 
   for (k = 0; k < REAR_FFT_BINS; k++)
     {
@@ -1413,7 +1497,6 @@ rear_process_hop(struct rear_state *state, int mode)
       float li = 0.5f * (state->spec_im[k] - state->spec_im[m]);
       float rr = 0.5f * (state->spec_im[k] + state->spec_im[m]);
       float ri = 0.5f * (state->spec_re[m] - state->spec_re[k]);
-      float step = state->measure_step;
       float l;
       float r;
       float normalizer;
@@ -1433,19 +1516,35 @@ rear_process_hop(struct rear_state *state, int mode)
       imag = state->cross_im[k] / normalizer;
       coherence = sqrtf(real * real + imag * imag);
       balance = 2.0f * normalizer / (l + r + 2.0f);
-      ambience = rear_smoothstep((l + r) / 8.0f) * rear_smoothstep((0.85f - coherence) / 0.70f)
-	* rear_smoothstep((balance - 0.35f) / 0.55f);
       // Require both channels and a phase near opposition. Direct panning and
       // mild stereo phase differences leave the front alone.
       surround = rear_smoothstep((-real - 0.64f) / 0.22f)
 	* rear_smoothstep((balance - 0.21f) / 0.22f);
-      // A strongly panned, phase-encoded effect has unequal amplitudes.
-      // Remove it in that ratio so it does not leave a phantom centre.
-      state->opposed_pan[k] = flush_tiny(state->opposed_pan[k] + step *
-	  (((l - r) / (l + r + 2.0f)) * rear_smoothstep((0.72f - balance) / 0.27f) - state->opposed_pan[k]));
-      state->ambience[k] = flush_tiny(state->ambience[k] + state->mask_step * (ambience - state->ambience[k]));
       state->surround[k] = flush_tiny(state->surround[k] + state->mask_step * (surround - state->surround[k]));
+      steered += state->loudness[k] * (l + r) * state->surround[k];
+      heard += state->loudness[k] * (l + r);
+      if (mode == 2)
+	{
+	  // A strongly panned, phase-encoded effect has unequal amplitudes.
+	  // Remove it in that ratio so it does not leave a phantom centre.
+	  state->opposed_pan[k] = flush_tiny(state->opposed_pan[k] + step *
+	      (((l - r) / (l + r + 2.0f)) * rear_smoothstep((0.72f - balance) / 0.27f) - state->opposed_pan[k]));
+	}
+      else
+	{
+	  ambience = rear_smoothstep((l + r) / 8.0f) * rear_smoothstep((0.85f - coherence) / 0.70f)
+	    * rear_smoothstep((balance - 0.35f) / 0.55f);
+	  state->ambience[k] = flush_tiny(state->ambience[k] + state->mask_step * (ambience - state->ambience[k]));
+	}
     }
+
+  // A sound really mixed to sit behind fills much of the spectrum. A few
+  // opposed bands in an ordinary song or a compressed video do not count, so
+  // there the front stays the recording, bit for bit.
+  steered = rear_smoothstep((steered / (heard + 1.0f) - 0.25f) / 0.30f);
+  state->steering = flush_tiny(state->steering + state->mask_step * (steered - state->steering));
+  if (mode == 2 && state->steering < 0.001f)
+    return;
 
   for (k = 0; k < REAR_FFT_BINS; k++)
     {
@@ -1454,59 +1553,62 @@ rear_process_hop(struct rear_state *state, int mode)
       float li = 0.5f * (state->spec_im[k] - state->spec_im[m]);
       float rr = 0.5f * (state->spec_im[k] + state->spec_im[m]);
       float ri = 0.5f * (state->spec_re[m] - state->spec_re[k]);
-      float bass = state->bass_weight[k];
+      float above = state->above_bass[k];
       float surround = rear_smooth_mask(state->surround, k);
-      float direct;
-      float side;
-      float pan = 0.0f;
 
       if (mode == 2)
 	{
 	  // Only subtract side energy. The original mid (dialogue, lead vocal,
 	  // kick) survives even in a bin that also contains a surround effect.
-	  direct = 1.0f;
-	  side = -0.94f * surround * bass;
-	  pan = rear_smooth_mask(state->opposed_pan, k);
+	  float side = -0.94f * surround * above * state->steering;
+	  float pan = rear_smooth_mask(state->opposed_pan, k);
+	  float sr = 0.5f * side * (lr - rr);
+	  float si = 0.5f * side * (li - ri);
+
 	  // Convert power pan to amplitude pan for the subtraction.
 	  pan /= 1.0f + sqrtf(fmaxf(0.0f, 1.0f - pan * pan));
+	  rear_pack(state->spec_re, state->spec_im, k,
+	    (1.0f + pan) * sr, (1.0f + pan) * si, -(1.0f - pan) * sr, -(1.0f - pan) * si);
 	}
       else
 	{
-	  float ambience = rear_smooth_mask(state->ambience, k);
-	  float width = fmaxf(surround, ambience);
+	  // Split each band by power, so moving between the two never dips.
+	  float wide = rear_smoothstep(fmaxf(surround, rear_smooth_mask(state->ambience, k)));
+	  float direct = REAR_DIRECT_GAIN * sqrtf(1.0f - wide);
+	  float ambient = REAR_AMBIENCE_GAIN * sqrtf(wide);
+	  float loud = state->loudness[k] * (lr * lr + li * li + rr * rr + ri * ri);
+	  // Above the bass nothing is played twice at the same moment: the back
+	  // answers the front a little later, with its own left and right. That
+	  // is what makes the room open up, at the loudness it was set to.
+	  // Hand over by power: the two parts are not in step, so this keeps the level.
+	  float change = sqrtf(1.0f - above * above) - 1.0f;
+	  float spread = above * fminf(REAR_SPREAD_MAX, state->makeup * sqrtf(direct * direct + ambient * ambient));
 
-	  // Leave a quiet fill for mono and panned sources. On wide material,
-	  // give the difference signal more room and keep the bass up front.
-	  direct = 0.16f + bass * (0.04f + 0.70f * width);
-	  side = bass * (0.23f * ambience + 0.20f * surround * (1.0f - surround));
-	}
-
-      {
-	float sr = 0.5f * side * (lr - rr);
-	float si = 0.5f * side * (li - ri);
-	lr = direct * lr + (1.0f + pan) * sr;
-	li = direct * li + (1.0f + pan) * si;
-	rr = direct * rr - (1.0f - pan) * sr;
-	ri = direct * ri - (1.0f - pan) * si;
-      }
-
-      // Pack the two real spectra back into one complex inverse transform.
-      state->spec_re[k] = lr - ri;
-      state->spec_im[k] = li + rr;
-      if (m != k)
-	{
-	  state->spec_re[m] = lr + ri;
-	  state->spec_im[m] = rr - li;
+	  loud_in += loud;
+	  loud_out += loud * (direct * direct + ambient * ambient);
+	  rear_pack(state->amb_re, state->amb_im, k, spread * lr, spread * li, spread * rr, spread * ri);
+	  rear_pack(state->spec_re, state->spec_im, k, change * lr, change * li, change * rr, change * ri);
 	}
     }
-  rear_fft(state, true);
+  rear_fft(state, state->spec_re, state->spec_im, true);
+  rear_overlap_add(state, state->change, state->spec_re, state->spec_im);
+  if (mode == 2)
+    return;
 
-  for (i = 0; i < n; i++)
+  rear_fft(state, state->amb_re, state->amb_im, true);
+  rear_overlap_add(state, state->ambient, state->amb_re, state->amb_im);
+
+  // Keep the pair as loud as it was set. Far slower than music moves, so it
+  // cannot pump, and it holds still through silence.
+  if (loud_in > 1e6f)
     {
-      unsigned at = (state->output_pos + i) % n;
-      float scale = state->window[i] * 0.5f / (float)n;
-      state->output[0][at] = flush_tiny(state->output[0][at] + state->spec_re[i] * scale);
-      state->output[1][at] = flush_tiny(state->output[1][at] + state->spec_im[i] * scale);
+      float wanted;
+
+      state->level_in += state->level_step * (loud_in - state->level_in);
+      state->level_out += state->level_step * (loud_out - state->level_out);
+      wanted = sqrtf(state->level_in / fmaxf(state->level_out, 1.0f));
+      wanted = fmaxf(REAR_MAKEUP_MIN, fminf(REAR_MAKEUP_MAX, wanted));
+      state->makeup += state->makeup_step * (wanted - state->makeup);
     }
 }
 
@@ -1528,74 +1630,148 @@ surround_pcm16(float value)
   return (int)lrintf(fmaxf(-32768.0f, fminf(32767.0f, value)));
 }
 
+// Forget everything heard before Surround was switched off, keep the song itself.
+static void
+rear_rest(struct rear_state *state)
+{
+  memset(state->change, 0, sizeof(state->change));
+  memset(state->ambient, 0, sizeof(state->ambient));
+  memset(state->history, 0, sizeof(state->history));
+  memset(state->allpass, 0, sizeof(state->allpass));
+  memset(state->power_left, 0, sizeof(state->power_left));
+  memset(state->power_right, 0, sizeof(state->power_right));
+  memset(state->cross_re, 0, sizeof(state->cross_re));
+  memset(state->cross_im, 0, sizeof(state->cross_im));
+  memset(state->ambience, 0, sizeof(state->ambience));
+  memset(state->surround, 0, sizeof(state->surround));
+  memset(state->opposed_pan, 0, sizeof(state->opposed_pan));
+  state->rear_peak_gain = 1.0f;
+  state->idle = true;
+}
+
+// mode 0 is the song as is, 1 the back of Surround, 2 the front. All of them,
+// and `direct` (Surround off, speaker tests), leave with the same delay.
 static void
 channel_mix_apply(uint8_t *buf, size_t size, int channels, int bits_per_sample, int mode, struct rear_state *state, bool direct)
 {
   size_t i;
 
-  if ((mode != 1 && mode != 2) || !state || channels != 2 || bits_per_sample != 16)
+  if (mode < 0 || mode > 2 || !state || channels != 2 || bits_per_sample != 16)
     return;
 
   for (i = 0; i + 3 < size; i += 4)
     {
-      float left = (float)(int16_t)(buf[i] | (buf[i + 1] << 8));
-      float right = (float)(int16_t)(buf[i + 2] | (buf[i + 3] << 8));
-      unsigned pos = state->pos;
-      unsigned out_at = state->output_pos;
-      float rear_left;
-      float rear_right;
-      int out_left;
-      int out_right;
+      unsigned at = state->input_pos;
+      float left = state->input[0][at];
+      float right = state->input[1][at];
+      int out_left = (int)left;
+      int out_right = (int)right;
 
-      state->input[0][state->input_pos] = left;
-      state->input[1][state->input_pos] = right;
-      state->input_pos = (state->input_pos + 1) % REAR_FFT_FRAMES;
+      state->input[0][at] = (float)(int16_t)(buf[i] | (buf[i + 1] << 8));
+      state->input[1][at] = (float)(int16_t)(buf[i + 2] | (buf[i + 3] << 8));
+      state->input_pos = (at + 1) % REAR_FFT_FRAMES;
 
-      rear_left = state->output[0][out_at];
-      rear_right = state->output[1][out_at];
-      state->output[0][out_at] = 0.0f;
-      state->output[1][out_at] = 0.0f;
-      state->output_pos = (out_at + 1) % REAR_FFT_FRAMES;
-
-      if (++state->hop_count >= REAR_FFT_HOP)
+      if (mode == 0 || (direct && state->wet <= state->wet_step))
 	{
-	  state->hop_count = 0;
-	  rear_process_hop(state, mode);
+	  // Plain song: no analysis, no rounding, exact samples.
+	  state->wet = 0.0f;
+	  if (!state->idle)
+	    rear_rest(state);
 	}
-
-      if (mode == 1)
+      else
 	{
-	  float peak;
-	  float gain;
+	  unsigned out_at = state->output_pos;
+	  float change_left = state->change[0][out_at];
+	  float change_right = state->change[1][out_at];
+	  float ambient_left = state->ambient[0][out_at];
+	  float ambient_right = state->ambient[1][out_at];
 
-	  rear_left = rear_allpass(state, 0, 1, rear_allpass(state, 0, 0, rear_left));
-	  rear_right = rear_allpass(state, 1, 1, rear_allpass(state, 1, 0, rear_right));
-	  state->history[0][pos] = rear_left;
-	  state->history[1][pos] = rear_right;
-	  rear_left = state->history[0][(pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES];
-	  rear_right = state->history[1][(pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES];
-	  state->pos = (pos + 1) % REAR_HISTORY_FRAMES;
+	  state->idle = false;
+	  state->change[0][out_at] = state->change[1][out_at] = 0.0f;
+	  state->ambient[0][out_at] = state->ambient[1][out_at] = 0.0f;
+	  state->output_pos = (out_at + 1) % REAR_FFT_FRAMES;
+	  if (++state->hop_count >= REAR_FFT_HOP)
+	    {
+	      state->hop_count = 0;
+	      rear_process_hop(state, mode);
+	    }
 
-	  // Link the channels so peak protection does not pull the image to one side.
-	  peak = fmaxf(fabsf(rear_left), fabsf(rear_right));
-	  gain = 1.0f + (state->rear_peak_gain - 1.0f) * (1.0f - state->rear_peak_release);
-	  state->rear_peak_gain = fminf(gain, 32000.0f / fmaxf(32000.0f, peak));
-	  rear_left *= state->rear_peak_gain;
-	  rear_right *= state->rear_peak_gain;
+	  state->wet += direct ? -state->wet_step : state->wet_step;
+	  state->wet = fmaxf(0.0f, fminf(1.0f, state->wet));
+
+	  if (mode == 1)
+	    {
+	      unsigned pos = state->pos;
+	      unsigned then = (pos + REAR_HISTORY_FRAMES - state->delay) % REAR_HISTORY_FRAMES;
+	      float gain;
+
+	      state->history[0][pos] = rear_allpass(state, 0, 1, rear_allpass(state, 0, 0, ambient_left));
+	      state->history[1][pos] = rear_allpass(state, 1, 1, rear_allpass(state, 1, 0, ambient_right));
+	      state->pos = (pos + 1) % REAR_HISTORY_FRAMES;
+	      left += state->wet * (change_left + state->history[0][then]);
+	      right += state->wet * (change_right + state->history[1][then]);
+
+	      // Link the channels so peak protection does not pull the image to one side.
+	      gain = state->rear_peak_gain + (1.0f - state->rear_peak_gain) * state->rear_peak_release;
+	      state->rear_peak_gain = fminf(gain, 32000.0f / fmaxf(32000.0f, fmaxf(fabsf(left), fabsf(right))));
+	      gain = 1.0f + state->wet * (state->rear_peak_gain - 1.0f);
+	      left *= gain;
+	      right *= gain;
+	    }
+	  else
+	    {
+	      left += state->wet * change_left;
+	      right += state->wet * change_right;
+	    }
+	  out_left = surround_pcm16(left);
+	  out_right = surround_pcm16(right);
 	}
-
-      // Keep the analysis warm while off, with exact PCM bypass once the fade ends.
-      state->wet += direct ? -state->wet_step : state->wet_step;
-      state->wet = fmaxf(0.0f, fminf(1.0f, state->wet));
-      if (state->wet == 0.0f)
-	continue;
-      out_left = surround_pcm16(left + state->wet * (rear_left - left));
-      out_right = surround_pcm16(right + state->wet * (rear_right - right));
 
       buf[i] = (uint8_t)((uint16_t)(int16_t)out_left & 0xff);
       buf[i + 1] = (uint8_t)((uint16_t)(int16_t)out_left >> 8);
       buf[i + 2] = (uint8_t)((uint16_t)(int16_t)out_right & 0xff);
       buf[i + 3] = (uint8_t)((uint16_t)(int16_t)out_right >> 8);
+    }
+}
+
+// Moves the sound clockwise round the four speakers, starting ahead. The four gains
+// follow every sample and their power always adds up to one, so it neither steps nor
+// swells. The opposite speakers are silent at each side.
+static void
+circle_apply(uint8_t *buf, size_t size, int channels, int bits_per_sample, int sample_rate, int mode, struct circle_state *state, bool on)
+{
+  float blend_step;
+  size_t i;
+
+  if ((mode != 1 && mode != 2) || channels != 2 || bits_per_sample != 16 || sample_rate <= 0)
+    return;
+
+  if (!on && state->blend <= 0.0f)
+    state->frame = 0;
+  if (state->frame >= (uint64_t)sample_rate * CIRCLE_SECONDS * CIRCLE_ROUNDS_MAX)
+    on = false;
+  if (!on && state->blend <= 0.0f)
+    return;
+
+  blend_step = 1.0f / (0.05f * (float)sample_rate);
+  for (i = 0; i + 3 < size; i += 4)
+    {
+      double turn = (double)(state->frame++ % ((uint64_t)sample_rate * CIRCLE_SECONDS)) / ((double)sample_rate * CIRCLE_SECONDS);
+      float angle = (float)(2.0 * M_PI * turn);
+      float depth = (float)M_PI_4 * (1.0f - cosf(angle));
+      float side = (float)M_PI_4 * (1.0f + sinf(angle));
+      float pair = (mode == 2) ? cosf(depth) : sinf(depth);
+      int left = (int16_t)(buf[i] | (buf[i + 1] << 8));
+      int right = (int16_t)(buf[i + 2] | (buf[i + 3] << 8));
+
+      state->blend = fmaxf(0.0f, fminf(1.0f, state->blend + (on ? blend_step : -blend_step)));
+      left = surround_pcm16((float)left * (1.0f + state->blend * (pair * cosf(side) - 1.0f)));
+      right = surround_pcm16((float)right * (1.0f + state->blend * (pair * sinf(side) - 1.0f)));
+
+      buf[i] = (uint8_t)((uint16_t)(int16_t)left & 0xff);
+      buf[i + 1] = (uint8_t)((uint16_t)(int16_t)left >> 8);
+      buf[i + 2] = (uint8_t)((uint16_t)(int16_t)right & 0xff);
+      buf[i + 3] = (uint8_t)((uint16_t)(int16_t)right >> 8);
     }
 }
 
@@ -1642,6 +1818,7 @@ channel_mix_process(struct airplay_master_session *ams)
 
   channel_levels_add(ams->mix_in, ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample);
   channel_mix_apply(ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample, ams->channel_mix, &ams->rear, outputs_rear_direct);
+  circle_apply(ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample, ams->quality.sample_rate, ams->channel_mix, &ams->circle, outputs_test_circle);
   channel_levels_add(ams->mix_out, ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample);
   ams->mix_frames += ams->samples_per_packet;
 
@@ -1731,6 +1908,11 @@ master_session_make(struct media_quality *quality, bool use_ptp, int channel_mix
       goto error;
     }
   ams->output_buffer_samples = (buffer_duration_ms - AIRPLAY_SCHED_LATENCY_MS) * quality->sample_rate / 1000;
+  // The channel mix hands every stereo stream over one analysis window late.
+  // Have the receiver play that much sooner: Surround costs no delay, lip sync
+  // does not depend on it, and these speakers stay in step with AirPlay 1 ones.
+  if (quality->channels == 2 && quality->bits_per_sample == 16 && ams->output_buffer_samples > REAR_FFT_FRAMES)
+    ams->output_buffer_samples -= REAR_FFT_FRAMES;
 
   CHECK_NULL(L_AIRPLAY, ams->rawbuf = malloc(ams->rawbuf_size));
   CHECK_NULL(L_AIRPLAY, ams->input_buffer = evbuffer_new());
@@ -2916,12 +3098,20 @@ packets_sync_send(struct airplay_master_session *ams)
   // used to live here as a file-scope static is now per-session (see the struct)
   // so every speaker gets a line, not just whichever one ran first.
   int64_t divergence_ms;
+  struct rtcp_timestamp wire_stamp;
+  int64_t apple_offset_ns = 0;
+  uint64_t apple_grandmaster;
 
   // Check if it is time send a sync packet to sessions that are already running
   is_sync_time = rtp_sync_is_time(ams->rtp_session);
 
   // Just used for logging, the clock shouldn't be too far from ams->cur_stamp.ts
   clock_gettime(CLOCK_MONOTONIC, &ts);
+
+  // DALI patch: on Apple's clock the anchor must be in that clock's time. Read
+  // once per round so every speaker in the room gets the same conversion.
+  if (ams->use_ptp && ptpd_apple_time(&apple_offset_ns, &apple_grandmaster))
+    ams->rtp_session->ptp_clock_id = apple_grandmaster;
 
   for (session = airplay_sessions; session; session = session->next)
     {
@@ -2950,11 +3140,18 @@ packets_sync_send(struct airplay_master_session *ams)
           session->offset_samples = dev->offset_ms * ams->rtp_session->quality.sample_rate / 1000;
       }
       cur_stamp.pos -= session->offset_samples;
+      wire_stamp = cur_stamp;
+      if (apple_offset_ns)
+	{
+	  int64_t wire_ns = (int64_t)cur_stamp.ts.tv_sec * 1000000000LL + cur_stamp.ts.tv_nsec + apple_offset_ns;
+	  wire_stamp.ts.tv_sec = wire_ns / 1000000000LL;
+	  wire_stamp.ts.tv_nsec = wire_ns % 1000000000LL;
+	}
 
       // A device has joined and should get an init sync packet
       if (session->state == AIRPLAY_STATE_CONNECTED)
 	{
-	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x90);
+	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, wire_stamp, 0x90);
 	  control_packet_send(session, sync_pkt);
 
 	  DPRINTF(E_DBG, L_AIRPLAY, "Start sync packet sent to '%s': offset=%d, cur_pos=%" PRIu32 ", cur_ts=%ld.%09ld, clock=%ld.%09ld, rtptime=%" PRIu32 ", timing=%s\n",
@@ -2963,7 +3160,7 @@ packets_sync_send(struct airplay_master_session *ams)
 	}
       else if (is_sync_time && session->state == AIRPLAY_STATE_STREAMING)
 	{
-	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x80);
+	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, wire_stamp, 0x80);
 	  control_packet_send(session, sync_pkt);
 
 	  // DALI patch: the joining-device branch above already logs cur_ts (the

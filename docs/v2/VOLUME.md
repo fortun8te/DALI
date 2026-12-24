@@ -68,3 +68,19 @@ The speaker writes remain one at a time through the engine's single request lane
 Michael: "the volume curve is weird". Measured read-only while playing: both receivers take DALI's command as their own volume percentage (command 42 → Powernode 43 %, 47 → Sonos 47 %), and the Powernode's dB is close to even across its scale (22 % = −49.8 dB, 43 % = −35.1 dB, ≈ 0.7 dB per percent). Under the V1 law (command = slider × master^0.7 × limit) plus the quiet-end PCM fade, the first Mac key was a ~10 dB jump, later keys shrank to ≈ 2 dB at the top, and the quiet end changed in two pieces a room delay apart.
 
 Now `RoomVolumePolicy.masterExponent = 1`: the command rises evenly with the Mac volume (limit 70 → 4.4 command points ≈ 3 dB per key), and the captured audio stays at unity unless muted, so every change is one change at the speaker with no FloorSync hold. The per-step leveling for MICHAEL D, balance trim, sliders and volume limit are unchanged and still multiply the command. Consequence: at the same Mac key the room is quieter in the middle (step 8 ≈ 5 dB quieter than before), equal at the top, and the first two keys are quiet. Not yet heard by Michael.
+
+## Mute transitions, 19 December 2026
+
+The 200 ms slider timer no longer delays changes between silent and audible PCM.
+Quiet-end receiver hold and gain smoothing still apply. Leaving a stream cancels
+its pending mute and floor checks and discards its receiver targets.
+
+A poll one step away from a positive command is tolerated only when both values
+are positive. Zero means protocol mute. On the first mismatch across zero for
+a target, reassert mute immediately or retry the audible target after 3 seconds.
+Repeated mismatches retain the 30 second cooldown. A poll cannot establish
+delivery or override an outstanding failure cooldown.
+
+## Mac volume key bursts, 19 December 2026, build 32
+
+During system playback the first nonzero master change starts a fixed 60 ms window. Later keys in that window share the deadline and only the final room plan reaches the coordinator. A pending slider timer can be brought forward. Mute transitions remain immediate. This reduces intermediate commands while retaining separate receiver writes. Physical balance after installation is unverified.

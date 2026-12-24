@@ -18,10 +18,24 @@ public enum CallAudio {
         return callAppBundleIDs.contains { let k = $0.lowercased(); return id == k || id.hasPrefix(k + ".") }
     }
 
+    /// Clean Mic (~/Projects/clean-mic) writes the echo-free microphone to a virtual device.
+    /// Capturing it would mute the call's microphone and play it in the room.
+    public static let neverCaptured: Set<String> = ["com.fortun8te.cleanmic"]
+
+    public static func isNeverCaptured(bundleID: String?) -> Bool {
+        bundleID.map { neverCaptured.contains($0.lowercased()) } ?? false
+    }
+
+    /// Everything the system tap leaves alone, besides DALI itself.
+    public static func leftOutObjects(in processes: [Process], keepCalls: Bool = keepCallsOnMac) -> [AudioObjectID] {
+        processes.filter { isNeverCaptured(bundleID: $0.bundleID) || (keepCalls && isCallApp(bundleID: $0.bundleID)) }.map(\.object)
+    }
+
     public struct Process: Equatable, Sendable {
-        public let object: AudioObjectID, pid: pid_t, bundleID: String?, isRunningInput: Bool
-        public init(object: AudioObjectID, pid: pid_t, bundleID: String?, isRunningInput: Bool) {
-            self.object = object; self.pid = pid; self.bundleID = bundleID; self.isRunningInput = isRunningInput
+        public let object: AudioObjectID, pid: pid_t, bundleID: String?, isRunningInput: Bool, isRunningOutput: Bool
+        public init(object: AudioObjectID, pid: pid_t, bundleID: String?, isRunningInput: Bool, isRunningOutput: Bool = false) {
+            self.object = object; self.pid = pid; self.bundleID = bundleID
+            self.isRunningInput = isRunningInput; self.isRunningOutput = isRunningOutput
         }
     }
 
@@ -45,7 +59,8 @@ public enum CallAudio {
         (HAL.objectList(kAudioHardwarePropertyProcessObjectList) ?? []).compactMap { obj in
             guard obj != kAudioObjectUnknown, let pid: pid_t = HAL.prop(obj, kAudioProcessPropertyPID) else { return nil }
             return Process(object: obj, pid: pid, bundleID: HAL.string(obj, kAudioProcessPropertyBundleID),
-                           isRunningInput: HAL.prop(obj, kAudioProcessPropertyIsRunningInput) == UInt32(1))
+                           isRunningInput: HAL.prop(obj, kAudioProcessPropertyIsRunningInput) == UInt32(1),
+                           isRunningOutput: HAL.prop(obj, kAudioProcessPropertyIsRunningOutput) == UInt32(1))
         }
     }
 
@@ -53,8 +68,10 @@ public enum CallAudio {
         keepCallsOnMac && micInUse(in: currentProcesses(), ownPID: getpid(), source: source)
     }
 
-    public static func isCallProcess(_ obj: AudioObjectID) -> Bool {
-        keepCallsOnMac && isCallApp(bundleID: HAL.string(obj, kAudioProcessPropertyBundleID))
+    /// True when the system tap leaves this process out, so its sound says nothing about the room.
+    public static func isLeftOut(_ obj: AudioObjectID) -> Bool {
+        let id = HAL.string(obj, kAudioProcessPropertyBundleID)
+        return isNeverCaptured(bundleID: id) || (keepCallsOnMac && isCallApp(bundleID: id))
     }
 }
 

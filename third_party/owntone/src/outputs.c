@@ -119,6 +119,7 @@ static uint64_t outputs_buffer_duration_ms;
 
 static bool outputs_exclusive_mode;
 bool outputs_rear_direct;
+bool outputs_test_circle;
 
 static struct outputs_callback_register outputs_cb_register[OUTPUTS_MAX_CALLBACKS];
 static struct event *outputs_deferredev;

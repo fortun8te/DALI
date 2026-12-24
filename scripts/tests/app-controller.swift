@@ -1,5 +1,7 @@
 import Foundation
 import AVFoundation
+import AppKit
+import Observation
 import Synchronization
 
 private final class RecoveryFixtureTap: CaptureTap, @unchecked Sendable {
@@ -86,6 +88,70 @@ struct AppControllerRegression {
         defaults.set("mirror", forKey: "dali.mode")
         defaults.set("keep", forKey: "unrelated.preference")
 
+        do {
+            var answer: CheckedContinuation<[NowItem], Never>?
+            var reads = 0
+            let monitor = NowPlayingMonitor(queryPlayers: {
+                reads += 1
+                return await withCheckedContinuation { answer = $0 }
+            })
+            defer { monitor.setActive(false); answer?.resume(returning: []) }
+            func track(_ name: String) -> [NowItem] {
+                [NowItem(title: name, source: "Music", app: "Music", kind: .music, live: false, held: false)]
+            }
+            func reply(_ name: String) {
+                let pending = answer; answer = nil
+                pending?.resume(returning: track(name))
+            }
+            monitor.setActive(true)
+            try await waitUntil({ answer != nil }, "initial track request")
+            for _ in 0..<12 { monitor.playerDidChange() }
+            reply("Old")
+            try await waitUntil({ answer != nil || !monitor.apps.isEmpty }, "track query completed")
+            try expect(monitor.apps.isEmpty && reads == 2, "a track change during lookup skips stale metadata and immediately refreshes once")
+            reply("Current")
+            try await waitUntil({ monitor.apps == track("Current") }, "second lookup supplies current metadata")
+            monitor.playerDidChange()
+            try await waitUntil({ answer != nil }, "track change interrupts polling delay")
+            monitor.setActive(false)
+            reply("Late")
+            await Task.yield()
+            try expect(monitor.apps.isEmpty, "a late lookup cannot restore a stopped session")
+        }
+        do {
+            let requests = Mutex(0)
+            let monitor = NowPlayingMonitor(queryPlayers: { [] }, fetchArtwork: { _ in
+                let count = requests.withLock { n in n += 1; return n }
+                if count == 1 { return nil } // One transient miss.
+                let c = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                return c?.makeImage()
+            })
+            let keys = (0...12).map { URL(fileURLWithPath: "/fixture/cover-\($0)") }
+            monitor.defersBackgroundWork = true
+            monitor.requestArtwork(keys[0])
+            await Task.yield()
+            try expect(requests.withLock { $0 } == 0, "cover loading yields to audio")
+            monitor.defersBackgroundWork = false
+            for _ in 0..<4 { monitor.requestArtwork(keys[0]) }
+            try await waitUntil({ monitor.artwork(keys[0]) != nil }, "retry a temporarily unavailable cover")
+            try expect(requests.withLock { $0 } == 2, "one request and one retry serve all views")
+            for url in keys.dropFirst().prefix(11) {
+                monitor.requestArtwork(url)
+                try await waitUntil({ monitor.artwork(url) != nil }, "cache cover")
+            }
+            monitor.requestArtwork(keys[0])
+            monitor.requestArtwork(keys[12])
+            try await waitUntil({ monitor.artwork(keys[12]) != nil }, "load thirteenth cover")
+            try expect(monitor.art.count == 12 && monitor.artwork(keys[0]) != nil && monitor.artwork(keys[1]) == nil,
+                       "evict the least recently used cover and retain the other eleven")
+            monitor.browserReport(json: #"[{"t":"Song - YouTube","h":"youtube.com","k":1},{"t":"Song - YouTube","h":"youtube.com","k":1}]"#)
+            try expect(monitor.items.count == 1 && monitor.items[0].title == "Song" && monitor.anyHeld,
+                       "a held video appears once even with duplicate reports")
+            monitor.browserReport(json: "[]")
+            try expect(monitor.items.isEmpty && !monitor.anyHeld, "a stopped video releases the sync indicator")
+        }
+
         // Exercise the production controller's restart budget with the real
         // CaptureController and fake hardware, including rebuild clock resets.
         do {
@@ -136,7 +202,7 @@ struct AppControllerRegression {
             // different source starts, without a browser resume request.
             recoveryStore.phase = .streaming
             recoveryStore.systemVolume = 0.5
-            for _ in 0..<24 {
+            for _ in 0..<120 {
                 taps.withLock { $0.last! }.emitSilence()
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -159,6 +225,104 @@ struct AppControllerRegression {
         try expect(DALIStore.shouldRejoinOutput(troubleReadings: 2, readyNow: false), "two misses can rejoin")
         try expect(!DALIStore.shouldRejoinOutput(troubleReadings: 5, readyNow: true), "new ready reading beats old trouble")
         do {
+            let room = DALIStore(defaults: defaults, backendEnabled: false)
+            room.phase = .streaming
+            let generation = room.streamGeneration
+            func output(_ side: String, ready: Bool) -> Output {
+                Output(id: side.lowercased(), name: "\(side) fixture", type: "AirPlay 2",
+                       selected: true, connected: ready, streaming: ready, volume: 8)
+            }
+            let partial = [output("Front", ready: true), output("Back", ready: false)]
+            let allDown = [output("Front", ready: false), output("Back", ready: false)]
+            var outputs = partial, state = "play"
+            func replay(_ change: () -> Void = {}) async -> Bool {
+                await room.needsNetworkReplay(generation: generation, readOutputs: { outputs },
+                                               readPlayer: { state }, settle: { change() })
+            }
+            room.sessionMembership.retain("Back fixture")
+            defaults.set(false, forKey: "dali.on.Back fixture")
+            var replayed = await replay()
+            try expect(!replayed, "a disabled retained output cannot interrupt the front")
+            defaults.removeObject(forKey: "dali.on.Back fixture")
+            replayed = await replay()
+            try expect(!replayed, "keep a healthy front playing and rejoin only the back")
+            outputs = allDown
+            replayed = await replay()
+            try expect(replayed, "confirm a complete outage before replay")
+            var playerReads = 0
+            replayed = await room.needsNetworkReplay(generation: generation, readOutputs: { allDown }, readPlayer: {
+                playerReads += 1
+                if playerReads == 2 { room.applyDiscoveredSpeakers(partial) }
+                return "play"
+            }, settle: {})
+            try expect(!replayed && room.readyOutputIDs.contains("front"), "a newer ready snapshot wins during the player query")
+            replayed = await replay { outputs = partial }
+            try expect(!replayed, "a speaker recovered while the network settled")
+            state = "stop"
+            replayed = await replay()
+            try expect(replayed, "a stopped engine with current intent needs recovery")
+            replayed = await replay { state = "play" }
+            try expect(!replayed, "a player that already resumed must not restart")
+            state = "stop"
+            replayed = await replay { room.pathSatisfied = false }
+            try expect(!replayed, "another path loss cancels recovery")
+            room.pathSatisfied = true
+            outputs = []
+            replayed = await replay()
+            try expect(!replayed, "no available speaker to replay to")
+            outputs = allDown
+            replayed = await room.needsNetworkReplay(generation: generation, readOutputs: { allDown },
+                readPlayer: { throw CancellationError() }, settle: {})
+            try expect(!replayed, "a failed read is not proof of a stopped player")
+            replayed = await replay { room.streamGeneration += 1 }
+            try expect(!replayed, "a stale probe must not touch the new session")
+            room.phase = .idle
+            room.mode = .player
+            room.phase = .streaming
+            room.isPlaying = false
+            replayed = await room.needsNetworkReplay(generation: room.streamGeneration, readOutputs: { allDown },
+                readPlayer: { "pause" }, settle: {})
+            try expect(!replayed, "leave a paused player alone")
+            try expect(room.statusText == "Paused" && room.primaryVerb == "Resume",
+                       "an intentionally paused player cannot show Live")
+            room.phase = .idle
+            room.mode = .mirror
+        }
+        do {
+            let ui = DALIStore(defaults: defaults, backendEnabled: false)
+            ui.applyPreviewState()
+            ui.phase = .starting
+            try expect(ui.primaryVerb == "Cancel" && ui.toggleBlockReason(for: ui.front!) != nil,
+                       "only cancellation is offered while connecting")
+            ui.phase = .streaming
+            ui.speakers[1].available = false
+            ui.speakers[1].health = .trouble
+            try expect(ui.statusText == "Back offline" && ui.isLit(ui.front) && !ui.isLit(ui.back),
+                       "identify the unavailable pair while retaining its healthy peer")
+            try expect(ui.toggleBlockReason(for: ui.front!) != nil && ui.toggleBlockReason(for: ui.back!) == nil,
+                       "the last live pair is protected, the missing one may be deselected")
+            ui.browserExtensionVersion = "1.2.11"
+            try expect(!ui.videoInSync, "an idle browser connection cannot claim that video is in sync")
+            ui.phase = .error("Unable to start")
+            try expect(ui.primaryVerb == "Try again", "errors expose a retry action")
+            let changed = Mutex(false)
+            withObservationTracking {
+                _ = ui.audioLevel; _ = ui.bassLevel; _ = ui.spectrum
+            } onChange: { changed.withLock { $0 = true } }
+            ui.audioLevel = 0.12; ui.bassLevel = 0.25; ui.spectrum = [0.7]
+            try expect(!changed.withLock { $0 }, "meter samples do not redraw the view hierarchy between animation frames")
+            for value in [0.0, 0.1, 23.74, 50.0, 74.4, 99.99, 100.0] {
+                let center = DALISlider.position(value, width: 152, knob: 14) + 7
+                let read = DALISlider.dragValue(at: center - 3, offset: 3, width: 152, knob: 14)
+                try expect(abs((read ?? -1) - value) < 1e-8, "grabbing the knob off-centre cannot shift its value")
+            }
+            try expect(DALISlider.dragValue(at: -99, offset: 0, width: 152, knob: 14) == 0 &&
+                       DALISlider.dragValue(at: 290, offset: 0, width: 152, knob: 14) == 100 &&
+                       DALISlider.dragValue(at: .nan, offset: 0, width: 152, knob: 14) == nil &&
+                       DALISlider.dragValue(at: 10, offset: 0, width: 0, knob: 14) == nil,
+                       "sliders clamp at either edge and ignore invalid or collapsed geometry")
+        }
+        do {
             let wakeStore = DALIStore(defaults: defaults, backendEnabled: false)
             wakeStore.phase = .streaming
             wakeStore.handleSystemSleep()
@@ -178,14 +342,13 @@ struct AppControllerRegression {
         func roomSpeaker(_ kind: RoomSpeaker.Kind, _ health: RoomSpeaker.Health, enabled: Bool = true) -> RoomSpeaker {
             RoomSpeaker(id: "\(kind)", name: "\(kind)", type: "AirPlay 2", kind: kind, enabled: enabled, relVolume: 100, health: health)
         }
-        func plainSong(_ room: [RoomSpeaker], surround: Bool = true, streaming: Bool = true, circle: Bool = false, testing: Bool = false) -> Bool {
-            DALIStore.surroundPlaysPlainSong(speakers: room, surround: surround, streaming: streaming, circleRunning: circle, testingPair: testing)
+        func plainSong(_ room: [RoomSpeaker], surround: Bool = true, streaming: Bool = true, testing: Bool = false) -> Bool {
+            DALIStore.surroundPlaysPlainSong(speakers: room, surround: surround, streaming: streaming, testSound: testing)
         }
         let bothPairs = [roomSpeaker(.front, .live), roomSpeaker(.back, .live)]
         try expect(!plainSong(bothPairs), "two live pairs run Surround")
         try expect(plainSong(bothPairs, surround: false), "the switch turns Surround off")
         try expect(plainSong(bothPairs, testing: true), "the corner test plays the plain signal")
-        try expect(!plainSong([roomSpeaker(.front, .live)], surround: false, circle: true), "the circle always uses the decoder")
         try expect(plainSong([roomSpeaker(.front, .live)]), "a front pair alone gets the whole song")
         try expect(plainSong([roomSpeaker(.back, .live)]), "a back pair alone gets the whole song")
         try expect(plainSong([roomSpeaker(.front, .live), roomSpeaker(.back, .off)]), "a pair that dropped out hands the whole song to the other")
@@ -255,6 +418,80 @@ struct AppControllerRegression {
         }
         try expect(store.captureMasterGain == 1, "full Mac volume has unity PCM gain")
 
+        // The faders move the real receiver commands, only ever down, and leave no trace.
+        store.systemVolume = 1
+        let savedBefore = NSDictionary(dictionary: defaults.dictionaryRepresentation())
+        func reaches(_ front: Int, _ back: Int, _ what: String) async throws {
+            try expect(store.roomVolumePlan.hardware == ["front": front, "back": back], "\(what): plan \(store.roomVolumePlan.hardware)")
+            try await waitUntil({
+                let writes = await transport.snapshot()
+                return writes.last(where: { $0.id == "front" })?.value == front && writes.last(where: { $0.id == "back" })?.value == back
+            }, "\(what) reaches both receivers")
+        }
+        store.startFaderTest()
+        try expect(store.isFaderTesting && store.isTestSoundPlaying && !store.surroundActive, "the faders start on the plain test sound")
+        try await reaches(16, 8, "faders in the middle")
+        store.setFader(RoomFader(sound: .noise, frontBack: -1)); try await reaches(16, 0, "all the way to the front")
+        store.setFader(RoomFader(sound: .noise, frontBack: 1)); try await reaches(0, 8, "all the way to the back")
+        store.setFader(RoomFader(sound: .noise, frontBack: 0.5)); try await reaches(8, 8, "halfway to the back")
+        store.setFader(RoomFader(sound: .noise, frontBack: -0.99)); try await reaches(16, 1, "almost at the front")
+        store.setFader(RoomFader(sound: .noise, leftRight: 1)); try await reaches(16, 8, "right leaves front and back alone")
+        // One speaker at a time: the other pair is muted, and it stays that way while the
+        // sound for the new side is still travelling.
+        store.setFader(RoomFader(sound: .noise))
+        for (corner, front, back) in [(DALIStore.SpeakerCorner.frontRight, 16, 0), (.backLeft, 0, 8), (.backRight, 0, 8), (.frontLeft, 16, 0)] {
+            let before = store.roomVolumePlan.hardware
+            store.playOnly(corner)
+            try expect(store.soloCorner == corner, "\(corner.title) shows at once")
+            try await Task.sleep(for: .seconds(store.roomDelaySec * 0.6))
+            try expect(store.roomVolumePlan.hardware == before, "no wrong speaker on the way to \(corner.title)")
+            try await waitUntil({ store.nextCorner == nil }, "\(corner.title) arrives")
+            try expect(store.roomFader?.leftRight == corner.leftRight, "\(corner.title) is on its side")
+            try await reaches(front, back, "only \(corner.title)")
+        }
+        store.playOnly(.backRight)
+        store.setFader(RoomFader(sound: .noise))
+        try await Task.sleep(for: .seconds(store.roomDelaySec + 0.2))
+        try expect(store.roomFader == RoomFader(sound: .noise), "moving a fader calls off a speaker on its way")
+        store.checkSync()
+        try expect(store.isFaderTesting && store.speakerTestTask == nil && store.syncCheck == .idle, "no other test starts over the faders")
+        store.setFader(RoomFader(sound: .music, frontBack: 1))
+        try expect(store.surroundActive, "with music the faders play Surround as you set it")
+        store.surround = false
+        try expect(store.isFaderTesting && !store.surroundActive, "Surround can be switched while the faders are up")
+        store.surround = true
+        store.stopFaderTest()
+        try expect(!store.isSpeakerTesting, "the faders let go at once with music")
+        try await reaches(16, 8, "after the faders")
+        store.startFaderTest(); store.setFader(RoomFader(sound: .noise, frontBack: 1)); store.stopFaderTest()
+        try expect(store.isFaderTesting, "the test sound plays out before the front comes back")
+        try await waitUntil({ !store.isSpeakerTesting }, "the faders let go after the test sound")
+        try await reaches(16, 8, "after the test sound")
+        try expect(savedBefore.isEqual(to: defaults.dictionaryRepresentation()), "the faders save nothing")
+
+        // Round the room: the engine moves the sound, so the speakers hold one volume.
+        store.toggleCircleTest()
+        try expect(store.isCircleTesting && !store.isFaderTesting, "the circle is its own test")
+        try await waitUntil({ store.circleHeardAt != nil }, "the circle starts")
+        let circleFrom = await transport.snapshot().count
+        try expect(store.isTestSoundPlaying && store.roomFader == RoomFader(sound: .noise), "every speaker is open for the circle")
+        try await Task.sleep(for: .seconds(2))
+        let circleTo = await transport.snapshot().count
+        try expect(circleTo == circleFrom, "going round never touches the volume")
+        store.cancelSpeakerTest()
+        try await waitUntil({ !store.isSpeakerTesting }, "Stop ends the circle")
+        try await reaches(16, 8, "after the circle")
+
+        // From the faders, the circle hands back to them; Stop ends the whole test.
+        store.startFaderTest(.music); store.toggleCircleTest()
+        try expect(store.isCircleTesting && store.isTestSoundPlaying, "the circle takes over the faders with the test sound")
+        store.toggleCircleTest()
+        try await waitUntil({ store.isFaderTesting }, "the circle hands back to the faders")
+        try expect(store.roomFader == RoomFader(sound: .music), "with the sound that was chosen, in the middle")
+        store.toggleCircleTest(); store.stopFaderTest()
+        try await waitUntil({ !store.isSpeakerTesting }, "Stop during the circle ends the test")
+        try await reaches(16, 8, "after stopping the circle")
+
         store.systemVolume = 1.0 / 16
         try await waitUntil({
             let writes = await transport.snapshot()
@@ -263,6 +500,34 @@ struct AppControllerRegression {
         }, "first step preserves both calibrated receiver commands")
         try expect(store.captureMasterGain == 1, "linear master keeps the captured room at unity on the first step")
 
+        let beforeBurst = await transport.snapshot().count
+        store.lastVolumePush = .now - .seconds(1)
+        store.systemVolume = 4.0 / 16
+        store.systemVolume = 3.0 / 16
+        store.systemVolume = 1.0 / 16
+        try expect(store.lastSentTargets == ["front": 1, "back": 1],
+                   "rapid Mac reversals never publish the intermediate loud pair")
+        try await waitUntil({ store.volumePushTask == nil }, "burst settles")
+        let afterBurst = await transport.snapshot().count
+        try expect(beforeBurst == afterBurst, "returning to the same level sends no receiver changes")
+
+        // A rapid down/up across zero can fall wholly inside one slider interval.
+        store.lastVolumePush = .now
+        store.scheduleVolumePush()
+        store.systemVolume = 0
+        try expect(store.captureMasterGain == 0 && store.muteRecheck != nil,
+                   "Mac mute immediately silences PCM while quiet receivers stay held")
+        store.systemVolume = 1.0 / 16
+        try expect(store.captureMasterGain == 1 && store.muteRecheck == nil,
+                   "unmute releases PCM without waiting for a slider timer")
+        store.systemVolume = 0
+        store.cancelVolumePush()
+        try expect(store.muteRecheck == nil && store.lastSentTargets.isEmpty,
+                   "teardown cannot leave a mute timer or receiver targets for the next stream")
+        store.systemVolume = 1.0 / 16
+        store.finishVolumeEdit()
+        try await waitUntil({ store.volumeController.applied == ["front": 1, "back": 1] },
+                            "new session can restore both receivers after a held mute")
         let beforeMute = await transport.snapshot().count
         store.systemVolume = 0
         try await waitUntil({ await transport.snapshot().count == beforeMute + 2 }, "zero Mac volume explicitly mutes both receivers")
@@ -295,6 +560,8 @@ struct AppControllerRegression {
 
         let sliderIntentAt = ContinuousClock.now
         store.setRelVolume(65, for: store.back!)
+        store.finishVolumeEdit()
+        try expect(store.volumePushTask == nil, "releasing the slider flushes the pending position without a second timer")
         try await waitUntil({ await transport.snapshot().last == RecordedVolumes.Write(id: "back", value: 7) },
                             "speaker slider routes through the real volume coordinator")
         let sliderReceivedAt = await transport.times().last!

@@ -199,6 +199,43 @@ final class CaptureTransportTests: XCTestCase {
         muted.fadeIn(sampleRate: 44100)
         XCTAssertTrue(scale(&muted, gain: 0).allSatisfy { $0 == 0 }, "A fade-in must never unmute")
     }
+    func testReturningStereoAfterSingleChannelNeverClipsOrCancels() throws {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 2, interleaved: false)!
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441)!
+        pcm.frameLength = 441
+        for side in 0...1 {
+            for gap in [false, true] {
+                for right: Float in [0.7, -0.7] {
+                    let converter = try XCTUnwrap(FormatConverter(from: format))
+                    func send(_ l: Float, _ r: Float) throws -> [Int16] {
+                        pcm.floatChannelData![0].update(repeating: l, count: 441)
+                        pcm.floatChannelData![1].update(repeating: r, count: 441)
+                        return try XCTUnwrap(converter.convert(pcm)).withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+                    }
+                    var rescued: [Int16] = []
+                    for _ in 0..<220 { rescued = try send(side == 0 ? 0.7 : 0, side == 1 ? 0.7 : 0) }
+                    XCTAssertTrue(rescued.allSatisfy { abs(Int($0) - 22_938) < 3 }, "Sustained mono still reaches both speakers")
+                    if gap {
+                        XCTAssertTrue(try send(0, 0).allSatisfy { $0 == 0 })
+                        let voice = try send(side == 0 ? 0.7 : 0, side == 1 ? 0.7 : 0)
+                        XCTAssertTrue(voice.allSatisfy { abs(Int($0) - 22_938) < 3 }, "A short pause cannot move a mono voice back to one side")
+                        XCTAssertTrue(try send(0, 0).allSatisfy { $0 == 0 })
+                    }
+                    let stereo = try send(0.7, right)
+                    XCTAssertTrue(stereo.allSatisfy { abs(Int($0)) <= 22_941 }, "The hand-over never overshoots")
+                    // The filled side lets go over 5 ms, half of this buffer, so it cannot click.
+                    XCTAssertTrue(stereo.enumerated().dropFirst(441).allSatisfy { i, sample in
+                        let expected = i.isMultiple(of: 2) || right > 0 ? 22_938 : -22_938
+                        return abs(Int(sample) - expected) < 3
+                    }, "Returning stereo lost its original levels or phase (side \(side), gap \(gap), R \(right))")
+                    let pan = try send(0.7, 0)
+                    XCTAssertTrue(stride(from: 1, to: pan.count, by: 2).allSatisfy { abs(Int(pan[$0])) <= 1 },
+                                  "Short pans after stereo keep their direction")
+                }
+            }
+        }
+    }
+
     func testConverterMutesBeforeDitherAndTracksSourceBeforeGain() throws {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 2, interleaved: false)!
         let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!

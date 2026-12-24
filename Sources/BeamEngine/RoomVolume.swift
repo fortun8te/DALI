@@ -8,11 +8,14 @@ public struct RoomVolumeSpeaker: Equatable, Sendable {
     public var curve: SpeakerLevelCurve?
     public var trim: Double
     public var masterCurve: SpeakerLevelCurve?
+    /// Share of the finished level, for the speaker test. It can only turn a speaker down.
+    public var fade: Double
 
     public init(id: String, slider: Double, gain: Double = 1, enabled: Bool = true,
-                curve: SpeakerLevelCurve? = nil, trim: Double = 0, masterCurve: SpeakerLevelCurve? = nil) {
+                curve: SpeakerLevelCurve? = nil, trim: Double = 0, masterCurve: SpeakerLevelCurve? = nil,
+                fade: Double = 1) {
         self.id = id; self.slider = slider; self.gain = gain; self.enabled = enabled
-        self.curve = curve; self.trim = trim; self.masterCurve = masterCurve
+        self.curve = curve; self.trim = trim; self.masterCurve = masterCurve; self.fade = fade
     }
 }
 
@@ -37,7 +40,11 @@ public enum RoomVolumePolicy {
             let gain = effectiveGain(for: speaker, systemMaster: master)
             let base = curve.map { slider * $0 * (ceiling / 100) } ?? slider
             let limited = min(min(base * gain, 100), ceiling)
-            hardware[speaker.id] = silent || !speaker.enabled ? 0 : Int(max(limited, 0).rounded())
+            let level = Int(max(limited, 0).rounded())
+            let fade = bounded(speaker.fade, fallback: 1, lower: 0, upper: 1)
+            // Zero is mute, so a faded speaker keeps playing until the fader reaches the end.
+            let faded = fade == 0 || level == 0 ? 0 : max(1, Int((Double(level) * fade).rounded()))
+            hardware[speaker.id] = silent || !speaker.enabled ? 0 : faded
         }
         return RoomVolumePlan(hardware: hardware, pcmGain: silent ? 0 : 1)
     }
@@ -233,6 +240,7 @@ public final class RoomVolumeCoordinator {
     private var failures: [String: Int] = [:], retryAt: [String: ContinuousClock.Instant] = [:]
     private var waiters: [Waiter] = []
     private var task: Task<Void, Never>?, sleeper: Task<Void, Error>?
+    private var repairedMuteMismatch: Set<String> = []
     private var lastPositiveWriteID: String?
     private var lastWriteStart: [String: ContinuousClock.Instant] = [:]
     public private(set) var applied: [String: Int] = [:]
@@ -258,7 +266,10 @@ public final class RoomVolumeCoordinator {
         let intentChanged = bounded != desired
         if intentChanged {
             revision += 1
-            for (id, value) in bounded where desired[id] != value { failures[id] = nil; retryAt[id] = nil }
+            for (id, value) in bounded where desired[id] != value {
+                failures[id] = nil; retryAt[id] = nil
+                repairedMuteMismatch.remove(id)
+            }
             desired = bounded
         }
         self.eligible = eligible
@@ -277,6 +288,7 @@ public final class RoomVolumeCoordinator {
     public func silence(_ id: String, session: Int) async -> Bool {
         guard active, self.session == session, desired[id] != nil else { return false }
         temporary[id] = 0; revision += 1; urgent = true; failures[id] = nil; retryAt[id] = nil; sleeper?.cancel()
+        settleObsoleteWaiters()
         return await awaitApplication(id, value: 0, session: session)
     }
 
@@ -289,16 +301,25 @@ public final class RoomVolumeCoordinator {
     public func restore(_ id: String, session: Int) async -> Bool {
         guard active, self.session == session, let value = desired[id] else { return false }
         temporary[id] = nil; eligible.insert(id); revision += 1; failures[id] = nil; retryAt[id] = nil; sleeper?.cancel()
+        settleObsoleteWaiters()
         return await awaitApplication(id, value: value, session: session)
     }
 
     public func observe(_ values: [String: Int], token: ObservationToken) {
         guard active, !isWriting, token == observationToken else { return }
-        for (id, value) in values where desired[id] != nil {
-            if value != target(id), temporary[id] == nil, eligible.contains(id), abs(value - (desired[id] ?? 0)) > 1 {
-                applied[id] = nil
-                if retryAt[id] == nil { retryAt[id] = now().advanced(by: .seconds(30)) }
-            }
+        for (id, value) in values {
+            guard let wanted = desired[id], temporary[id] == nil, eligible.contains(id),
+                  value != wanted else { continue }
+            // Zero is protocol mute. Command 1 is audible, even though its
+            // numerical distance from mute is within the rounding tolerance.
+            let muteMismatch = wanted == 0 || value == 0
+            guard muteMismatch || abs(value - wanted) > 1 else { continue }
+            applied[id] = nil
+            guard retryAt[id] == nil else { continue }
+            let firstRepair = muteMismatch && repairedMuteMismatch.insert(id).inserted
+            let delay = firstRepair ? (wanted == 0 ? 0 : 3) : 30
+            retryAt[id] = now().advanced(by: .seconds(delay))
+            if firstRepair { sleeper?.cancel() }
         }
         finishSatisfiedWaiters(); startDriver()
     }
@@ -307,7 +328,7 @@ public final class RoomVolumeCoordinator {
         driverGeneration += 1; sleeper?.cancel(); sleeper = nil; task?.cancel(); task = nil; isWriting = false
         desired.removeAll(); applied.removeAll(); eligible.removeAll(); temporary.removeAll()
         failures.removeAll(); retryAt.removeAll(); urgent = false; revision += 1
-        lastPositiveWriteID = nil; lastWriteStart.removeAll()
+        lastPositiveWriteID = nil; lastWriteStart.removeAll(); repairedMuteMismatch.removeAll()
         let old = waiters; waiters.removeAll()
         for waiter in old { waiter.continuation.resume(returning: false) }
     }
@@ -372,6 +393,9 @@ public final class RoomVolumeCoordinator {
             guard let value = target(id) else { continue }
             let epoch = session
             if value > 0 { lastPositiveWriteID = id }
+            // A previous receipt cannot satisfy a new mute while an opposite
+            // command is on the wire, even if its response hasn't arrived yet.
+            applied[id] = nil
             isWriting = true; writes += 1; lastWriteStart[id] = instant
             let result = await write(id, value)
             guard active, generation == driverGeneration, epoch == session, !Task.isCancelled else { return }
@@ -392,7 +416,7 @@ public final class RoomVolumeCoordinator {
                     failures[id] = nil; retryAt[id] = nil
                 }
             }
-            finishSatisfiedWaiters(); settleObsoleteWaiters(); urgent = false
+            settleObsoleteWaiters(); finishSatisfiedWaiters(); urgent = false
         }
     }
 
@@ -417,9 +441,15 @@ public final class RoomVolumeCoordinator {
     }
 
     private func settleObsoleteWaiters() {
-        let done = waiters.filter { $0.session != session || target($0.id) != $0.value }
-        waiters.removeAll { $0.session != session || target($0.id) != $0.value }
-        for waiter in done { waiter.continuation.resume(returning: false) }
+        // Keep this in step with pendingIDs: losing eligibility can strand
+        // a positive restore even when its requested value hasn't changed.
+        for i in waiters.indices.reversed() {
+            let waiter = waiters[i]
+            if waiter.session != session || desired[waiter.id] == nil ||
+                target(waiter.id) != waiter.value || (waiter.value > 0 && !eligible.contains(waiter.id)) {
+                waiters.remove(at: i).continuation.resume(returning: false)
+            }
+        }
     }
 }
 

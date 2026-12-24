@@ -19,6 +19,7 @@ private final class FakeHAL: @unchecked Sendable {
     private var written: [Write] = []
     private var volumeReads = 0
     private var noVolume = false
+    private var noMuteRead = false
     let delay: TimeInterval = 0.06
 
     func pause() {
@@ -37,6 +38,7 @@ private final class FakeHAL: @unchecked Sendable {
         if selector == kAudioHardwarePropertyDefaultOutputDevice {
             data.assumingMemoryBound(to: AudioObjectID.self).pointee = defaultID
         } else if selector == kAudioDevicePropertyMute {
+            if noMuteRead { return kAudioHardwareUnspecifiedError }
             data.assumingMemoryBound(to: UInt32.self).pointee = values[device]?.1 ?? 0
         } else {
             if noVolume { return kAudioHardwareUnknownPropertyError }
@@ -69,6 +71,7 @@ private final class FakeHAL: @unchecked Sendable {
     func writes() -> [Write] { lock.lock(); defer { lock.unlock() }; return written }
     func volumeReadCount() -> Int { lock.lock(); defer { lock.unlock() }; return volumeReads }
     func omitVolume(_ omit: Bool) { lock.lock(); noVolume = omit; lock.unlock() }
+    func failMuteRead(_ fail: Bool) { lock.lock(); noMuteRead = fail; lock.unlock() }
     func listenerCount() -> Int { lock.lock(); defer { lock.unlock() }; return listeners.count }
     func hasListeners(_ device: AudioObjectID) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -157,6 +160,20 @@ private final class Changes: @unchecked Sendable {
         try expect(observer?.current() == nil, "initial cache stays unknown until actual read")
         try await waitUntil("muted initial snapshot") { events.values().last == 0 }
         try expect(observer?.current() == 0, "initial mute uses effective zero")
+        let beforeMuteFailure = events.values().count
+        FakeHAL.shared.failMuteRead(true)
+        FakeHAL.shared.fire(42, selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+        try await waitUntil("unreadable mute flag") { events.values().count > beforeMuteFailure }
+        try expect(observer?.current() == 0 && events.values().allSatisfy { $0 == 0 },
+                   "failed mute read must not unmute the room")
+        FakeHAL.shared.route(kAudioObjectUnknown)
+        try await waitUntil("unplug muted output") { !FakeHAL.shared.hasListeners(42) }
+        try await Task.sleep(for: .milliseconds(420))
+        try expect(observer?.current() == 0 && events.values().allSatisfy { $0 == 0 },
+                   "a delayed mute retry cannot publish a fabricated volume on unplug")
+        FakeHAL.shared.route(42)
+        try await waitUntil("reconnect muted output") { FakeHAL.shared.hasListeners(42) }
+        FakeHAL.shared.failMuteRead(false)
         FakeHAL.shared.mute(42, false)
         try await waitUntil("unmute scalar") { abs((observer?.current() ?? -1) - 0.65) < 0.001 }
 
