@@ -200,6 +200,8 @@ struct output_buffer
 
 // DALI: while true, rear streams play the input straight through (Surround off, speaker test).
 extern bool outputs_rear_direct;
+// DALI: while true, the front and back pairs move the input round the room (speaker test).
+extern bool outputs_test_circle;
 
 struct output_definition
 {

@@ -49,6 +49,57 @@ final class RoomVolumeCoordinatorTests: XCTestCase {
         XCTFail("Coordinator did not reach the expected state")
     }
 
+    func testInterruptedRestoreCannotStrandARejoin() async {
+        let transport = VolumeTransportFixture()
+        let coordinator = RoomVolumeCoordinator(minimumSpacing: .zero) { await transport.write($0, $1) }
+        let targets = ["a": 25, "b": 35]
+        coordinator.update(session: 1, active: true, targets: targets, eligible: ["a"])
+        await waitFor { await transport.count == 1 }
+        let token = coordinator.observationToken
+        var outcome: Bool?
+        let pending = Task { outcome = await coordinator.restore("b", session: 1) }
+        await waitFor { coordinator.observationToken != token }
+        // A refresh excludes the recovering speaker while another write is on the wire.
+        coordinator.update(session: 1, active: true, targets: targets, eligible: ["a"])
+        await transport.finish()
+        await waitFor { coordinator.applied["a"] == 25 }
+        await waitFor { outcome != nil }
+        XCTAssertEqual(outcome, false)
+        coordinator.update(session: 1, active: true, targets: ["a": 25, "b": 49], eligible: ["a", "b"])
+        await waitFor { await transport.count == 2 }
+        equal(await transport.last, 49)
+        await transport.finish()
+        await waitFor { coordinator.applied["b"] == 49 }
+        coordinator.stop(session: 2)
+        await pending.value
+    }
+
+    func testSilenceWaitsForANewReceiptWhenRestoreIsAlreadyInFlight() async {
+        let transport = VolumeTransportFixture()
+        let coordinator = RoomVolumeCoordinator(minimumSpacing: .zero) { await transport.write($0, $1) }
+        coordinator.update(session: 1, active: true, targets: ["front": 30], eligible: [])
+        let first = Task { await coordinator.silence("front", session: 1) }
+        await waitFor { await transport.count == 1 }
+        await transport.finish()
+        isTrue(await first.value)
+        let restore = Task { await coordinator.restore("front", session: 1) }
+        await waitFor { await transport.count == 2 }
+        let token = coordinator.observationToken
+        var outcome: Bool?
+        let second = Task { outcome = await coordinator.silence("front", session: 1) }
+        await waitFor { coordinator.observationToken != token }
+        XCTAssertNil(outcome, "The old zero predates the positive write")
+        await transport.finish()
+        await waitFor { await transport.count == 3 }
+        XCTAssertNil(outcome)
+        equal(await transport.last, 0)
+        await transport.finish()
+        await second.value
+        XCTAssertEqual(outcome, true)
+        isFalse(await restore.value)
+        coordinator.stop(session: 2)
+    }
+
     func testSliderBurstConvergesOnLatestIntentWithTwoRequests() async {
         let transport = VolumeTransportFixture()
         let coordinator = RoomVolumeCoordinator(minimumSpacing: .zero) { await transport.write($0, $1) }
@@ -213,6 +264,35 @@ final class RoomVolumeCoordinatorTests: XCTestCase {
         coordinator.update(session: 1, active: true, targets: ["front": 20], eligible: ["front"])
         await waitFor { coordinator.applied["front"] == 20 }
         equal(await transport.count, 4)
+        coordinator.stop(session: 2)
+    }
+
+    func testZeroIsNotRoundingNoiseAndRepairIsBounded() async {
+        let clock = VolumeClockFixture()
+        let transport = InstantVolumeFixture()
+        let coordinator = RoomVolumeCoordinator(minimumSpacing: .zero, now: { clock.instant },
+                                                sleep: { await clock.advance($0); await Task.yield() }) {
+            id, _ in await transport.write(id)
+        }
+        coordinator.update(session: 1, active: true, targets: ["front": 1], eligible: ["front"])
+        await waitFor { coordinator.applied["front"] == 1 }
+        coordinator.observe(["front": 2], token: coordinator.observationToken)
+        XCTAssertEqual(coordinator.applied["front"], 1, "Positive one-step drift is harmless")
+        coordinator.observe(["front": 0], token: coordinator.observationToken)
+        XCTAssertNil(coordinator.applied["front"], "An engine mute cannot stand in for step one")
+        await waitFor { coordinator.applied["front"] == 1 }
+        equal(await transport.count, 2)
+        equal(clock.sleeps, [.seconds(3)])
+        coordinator.observe(["front": 0], token: coordinator.observationToken)
+        await waitFor { coordinator.applied["front"] == 1 }
+        equal(clock.sleeps, [.seconds(3), .seconds(30)])
+        coordinator.update(session: 1, active: true, targets: ["front": 0], eligible: ["front"])
+        await waitFor { coordinator.applied["front"] == 0 }
+        coordinator.observe(["front": 1], token: coordinator.observationToken)
+        XCTAssertNil(coordinator.applied["front"], "A positive step cannot stand in for mute")
+        await waitFor { coordinator.applied["front"] == 0 }
+        equal(await transport.count, 5)
+        equal(clock.sleeps, [.seconds(3), .seconds(30)])
         coordinator.stop(session: 2)
     }
 

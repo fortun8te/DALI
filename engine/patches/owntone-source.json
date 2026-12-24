@@ -2,7 +2,7 @@
   "schema": 1,
   "upstream_repository": "https://github.com/owntone/owntone-server",
   "upstream_commit": "84e3755198c44c36ddf91e9919634807d68f69f9",
-  "patch_sha256": "5722f9905c5b762c1c6c37e74b6298262acf25e7fdd17ef6987054fd070f4c77",
+  "patch_sha256": "80c97eb1c193cecc84d719e8c0615551d0c6be35db32d8072ccbd4740fd439d8",
   "files": {
     ".clang-format": {
       "sha256": "3163969118efe7fdb50355d2797ecc0a37b211c9bb5f0c51186e579ce2a0af64",
@@ -1245,7 +1245,7 @@
       "executable": false
     },
     "src/outputs/airplay.c": {
-      "sha256": "8bc47bfcebd9d6d7b0f2f5efdd8181d3812f976ce4579f8cf0c79b4cbec384f2",
+      "sha256": "bca9cd3940a52721d08323bb98a16bf579c9f1b52e040b70ed41f8b10fd87fd2",
       "executable": false
     },
     "src/outputs/airplay_events.c": {

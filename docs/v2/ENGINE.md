@@ -180,3 +180,17 @@ This source correction is not in the installed engine or current vendored binary
 ## Network-recovery integration, 17 October 2026
 
 The source-only resend correction above is now rebuilt, installed and present in the vendor tree. The rebuilt executable uses the same dependency bytes as the preceding working app. Sanitized C regressions, source reconstruction and relocated runtime packaging pass. A sandboxed private startup test used a fresh empty database and no selected outputs; readiness was217ms. Live app playback subsequently connected both receivers in3.385s, with zero send errors in the recorded30s delivery window. Physical audibility/lip-sync remains separate. See build/network-recovery-20261017 receipts and the dated shared-project handoff.
+
+## Surround (21 Dec 2026)
+
+`channel_mix_apply()` in `third_party/owntone/src/outputs/airplay.c`. Mix 0 is the song as is, 1 the back pair, 2 the front pair.
+
+- The bass (below about 150 Hz) is the recording in both pairs, in phase. Never filter, delay or lower it in one pair.
+- The front is the recording, sample for sample, unless much of the spectrum is mixed in opposite phase, which is how a stereo mix marks sound behind you.
+- Above the bass the back never repeats the front at the same moment: everything goes through a 13 ms delay and per-side all-pass filters, ambience louder than direct sound, then a slow leveller restores the loudness the pair was set to. (The first 21 Dec version kept direct sound in step and was barely audible as surround.) The front/back split belongs to the user.
+- Every 16-bit stereo stream is one analysis window (512 frames) late, in every mode. `output_buffer_samples` makes up for it, so Surround adds no delay and extra speakers stay in step.
+- Off runs no analysis. `scripts/tests/rear-surround.sh` holds all of the above.
+
+The speaker test's circle is `circle_apply()`, switched by `test_circle` on `PUT /api/outputs/{id}`: four gains recalculated every sample, constant power, off bit for bit. It ends itself after three rounds.
+
+The earlier mix cut the back by a median 14.5 dB, bass included, over 78 minutes of logged music.

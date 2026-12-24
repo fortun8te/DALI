@@ -335,6 +335,40 @@ final class EngineLifecycleTests: XCTestCase {
         await supervisor.stop()
         XCTAssertNil(fixture.pid)
     }
+    func testStopDuringRespawnLookupCannotRestartPlayback() async throws {
+        for invalidate in [false, true] {
+            let fixture = try ChildFixture.make()
+            defer { fixture.cleanup() }
+            let transport = ControlledBeamTransport()
+            let api = BeamAPI(lane: RequestLane(transport: transport))
+            let supervisor = EngineSupervisor(binary: fixture.binary, config: fixture.config,
+                                              api: api, runtime: fixture.runtime())
+            let first = Task { try await supervisor.start() }
+            try await eventually { await transport.observation.requests.count == 1 }
+            await transport.reply()
+            try await first.value
+            await supervisor.setResumePlayback(true)
+            let pid = try XCTUnwrap(fixture.pid)
+            kill(pid, SIGKILL) // Disposable child identified by its exact temporary executable.
+            try await eventually { await transport.observation.requests.count == 2 }
+            await transport.reply()
+            try await eventually { await transport.observation.requests.count == 3 }
+            let lookup = await transport.observation.requests.last?.url?.path
+            XCTAssertEqual(lookup, "/api/search")
+            if invalidate { api.invalidateSession() }
+            else { await supervisor.setResumePlayback(false) }
+            await transport.reply(Data(#"{"tracks":{"items":[{"title":"beam.pipe","uri":"library:track:1"}]}}"#.utf8))
+            // Cross the old one-second retry boundary.
+            try await Task.sleep(for: .milliseconds(1200))
+            let result = await transport.observation
+            XCTAssertEqual(result.requests.count, 3, "Stop must fence both delayed lookup and queue writes")
+            await supervisor.setResumePlayback(false)
+            api.invalidateSession()
+            if result.active > 0 { await transport.reply() }
+            await supervisor.stop()
+        }
+    }
+
     func testSpotifyConcurrentStartsAndStartDuringStopNeverOverlapChildren() async throws {
         let fixture = try ChildFixture.make(binaryName: "librespot")
         defer { fixture.cleanup() }
@@ -347,6 +381,8 @@ final class EngineLifecycleTests: XCTestCase {
         let second = Task { try await supervisor.start() }
         try await first.value
         try await second.value
+        // A running process may not have reached its first trace write yet.
+        try await eventually { !fixture.events.isEmpty }
         XCTAssertEqual(fixture.events.count, 1)
         let stopping = Task { await supervisor.stop() }
         // Request a replacement while graceful teardown still owns the gate.
@@ -354,6 +390,7 @@ final class EngineLifecycleTests: XCTestCase {
         let next = Task { try await supervisor.start() }
         await stopping.value
         try await next.value
+        try await eventually { fixture.events.count >= 3 }
         XCTAssertEqual(fixture.events.map { $0.split(separator: " ")[0] }, ["start", "stop", "start"])
         await supervisor.stop()
         XCTAssertNil(fixture.pid)
@@ -364,7 +401,10 @@ final class EngineLifecycleTests: XCTestCase {
         defer { fixture.cleanup() }
         try FileManager.default.createDirectory(at: fixture.config.etcDir, withIntermediateDirectories: true)
         let supervisor = SpotifySupervisor(binary: fixture.binary,
-            pipePath: fixture.config.confFile, cacheDir: fixture.root.appendingPathComponent("cache"))
+            pipePath: fixture.config.confFile, cacheDir: fixture.root.appendingPathComponent("cache"),
+            // Keep the receiver in startup until stop cancels the poll, even
+            // when process launch and the test executor are heavily loaded.
+            waitForStartupPoll: { try await Task.sleep(for: .seconds(10)) })
         let starting = Task { try await supervisor.start() }
         try await eventually { fixture.pid != nil }
         let stopping = Task { await supervisor.stop() }
@@ -406,6 +446,7 @@ final class EngineLifecycleTests: XCTestCase {
             pipePath: fixture.config.confFile, cacheDir: fixture.root.appendingPathComponent("cache"),
             terminate: { _, _ in false })
         try await supervisor.start()
+        try await eventually { fixture.pid != nil }
         let result = await supervisor.stopConfirmed()
         let active = await supervisor.hasActiveProducer
         XCTAssertFalse(result)
@@ -428,6 +469,7 @@ final class EngineLifecycleTests: XCTestCase {
         let supervisor = SpotifySupervisor(binary: fixture.binary,
             pipePath: fixture.config.confFile, cacheDir: fixture.root.appendingPathComponent("cache"))
         try await supervisor.start()
+        try await eventually { fixture.pid != nil }
         let confirmed = await supervisor.stopConfirmed()
         XCTAssertTrue(confirmed)
         let active = await supervisor.hasActiveProducer
@@ -443,6 +485,7 @@ final class EngineLifecycleTests: XCTestCase {
         let supervisor = SpotifySupervisor(binary: fixture.binary,
             pipePath: fixture.config.confFile, cacheDir: fixture.root.appendingPathComponent("cache"))
         try await supervisor.start()
+        try await eventually { fixture.pid != nil }
         let stopping = Task { await supervisor.stopConfirmed() }
         try await eventually { await supervisor.shutdownEpoch == 1 }
         let starting = Task { try await supervisor.start() }

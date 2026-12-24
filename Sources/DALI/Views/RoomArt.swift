@@ -70,19 +70,23 @@ enum RoomArt {
             startPoint: CGPoint(x: size.width / 2, y: size.height),
             endPoint: CGPoint(x: size.width / 2, y: 0)))
 
-        // The listener: an open arc and a still point.
+        // The listener is lit by the room. Keep the centre mark legible
+        // without adding a control to the drawing.
         let me = RoomLayout.listener.scaled(to: size)
+        ctx.fill(Path(ellipseIn: CGRect(x: me.x - 24, y: me.y - 24, width: 48, height: 48)),
+                 with: .radialGradient(Gradient(colors: [.bloomHighlight.opacity(0.075), .clear]),
+                                       center: me, startRadius: 0, endRadius: 24))
         var seat = Path()
         seat.addArc(center: me, radius: 10, startAngle: .degrees(22), endAngle: .degrees(158),
                     clockwise: false)
         ctx.stroke(seat, with: .linearGradient(Gradient(stops: [
             .init(color: .warmWhite.opacity(0.06), location: 0),
-            .init(color: .warmWhite.opacity(0.36), location: 0.5),
+            .init(color: .warmWhite.opacity(0.48), location: 0.5),
             .init(color: .warmWhite.opacity(0.06), location: 1),
         ]), startPoint: CGPoint(x: me.x - 10, y: me.y), endPoint: CGPoint(x: me.x + 10, y: me.y)),
                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
         ctx.fill(Path(ellipseIn: CGRect(x: me.x - 2, y: me.y - 2, width: 4, height: 4)),
-                 with: .color(.warmWhite.opacity(0.6)))
+                 with: .color(.warmWhite.opacity(0.78)))
     }
 
     // MARK: cabinets (cached, two looks each)
@@ -243,7 +247,7 @@ enum RoomArt {
 
         // The wrap-around fabric grille on the room-facing half: a lighter weave that
         // fades toward the matte top.
-        var grille = top
+        let grille = top
         grille.fill(Path(CGRect(x: -w / 2, y: fy * 0.30, width: w, height: fy * 0.70 + 1)),
                     with: .linearGradient(Gradient(stops: [
                         .init(color: .paper.opacity(0), location: 0),
@@ -307,117 +311,10 @@ enum RoomArt {
         ]), startPoint: CGPoint(x: 0, y: front), endPoint: CGPoint(x: 0, y: back)), lineWidth: width)
     }
 
-    private static func rimAlpha(_ lit: Double) -> Double { 0.22 + (0.46 - 0.22) * lit }
-
-    // MARK: live light (per frame)
-
-    /// The pool a live cabinet sits in: a corona peaking just outside the
-    /// silhouette, pushed a little along its aim.
-    static func drawPool(_ ctx: GraphicsContext, at p: CGPoint, aim: Double, cabinet: Cabinet,
-                         light: Double, energy: Double) {
-        let a = (0.065 * light + 0.08 * energy)
-        guard a > 0.003 else { return }
-        let r = cabinet.pool * (0.75 + 0.25 * light) + 30 * energy
-        let c = CGPoint(x: p.x + cos(aim) * r * 0.14, y: p.y + sin(aim) * r * 0.14)
-        ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
-                 with: .radialGradient(Gradient(stops: [
-                    .init(color: meridian(0.00, a * 0.9), location: 0.00),
-                    .init(color: meridian(0.10, a), location: 0.14),
-                    .init(color: meridian(0.35, a * 0.5), location: 0.32),
-                    .init(color: meridian(0.60, a * 0.18), location: 0.58),
-                    .init(color: meridian(1.00, 0), location: 1.00),
-                 ]), center: c, startRadius: 0, endRadius: r))
-    }
-
-    /// A one-shot wake leaving a cabinet: a pair going live, or a beat.
-    /// Connecting: rings of light leave the listener one after another and travel out
-    /// across the room until they have passed every speaker.
-    private static let searchPeriod = 2.1
-    private static let searchRings = 3
-
-    private static func searchReach(_ size: CGSize) -> Double { hypot(size.width, size.height) * 0.62 }
-
-    static func drawSearch(_ ctx: GraphicsContext, from me: CGPoint, size: CGSize, time: Double) {
-        let reach = searchReach(size)
-        for ring in 0..<searchRings {
-            let phase = (time / searchPeriod + Double(ring) / Double(searchRings)).truncatingRemainder(dividingBy: 1)
-            let radius = 12 + reach * easeOutCubic(phase)
-            let alpha = smoothstep(phase / 0.10) * pow(1 - phase, 1.6)
-            guard alpha > 0.004 else { continue }
-            let circle = Path(ellipseIn: CGRect(x: me.x - radius, y: me.y - radius, width: radius * 2, height: radius * 2))
-            ctx.stroke(circle, with: .color(Color.bloomPeriwinkle.opacity(0.10 * alpha)), lineWidth: 5)
-            ctx.stroke(circle, with: .color(Color.bloomHighlight.opacity(0.34 * alpha)), lineWidth: 0.9)
-        }
-    }
-
-    /// 0...1: how much a ring is passing this distance from the listener right now.
-    static func searchFlare(distance: Double, size: CGSize, time: Double) -> Double {
-        let reach = searchReach(size)
-        var flare = 0.0
-        for ring in 0..<searchRings {
-            let phase = (time / searchPeriod + Double(ring) / Double(searchRings)).truncatingRemainder(dividingBy: 1)
-            let radius = 12 + reach * easeOutCubic(phase)
-            let gap = (radius - distance) / 34
-            flare = max(flare, exp(-gap * gap) * pow(1 - phase, 0.6))
-        }
-        return flare * 0.9
-    }
-
-    static func drawPulse(_ ctx: GraphicsContext, at p: CGPoint, aim: Double, progress: Double,
-                          from r0: CGFloat, to r1: CGFloat, alpha: Double) {
-        let e = easeOutCubic(progress)
-        let a = alpha * smoothstep(progress / 0.04) * pow(1 - progress, 1.4)
-        guard a > 0.004 else { return }
-        let r = r0 + (r1 - r0) * e
-        let base = Angle(radians: aim)
-        let spread = Angle.degrees(100)
-        var arc = Path()
-        arc.addArc(center: p, radius: r, startAngle: base - spread, endAngle: base + spread, clockwise: false)
-        ctx.stroke(arc, with: arcShading(center: p, radius: r, base: base, spread: spread,
-                                         color: meridian(e, a * 0.5)),
-                   style: StrokeStyle(lineWidth: 4.5, lineCap: .round))
-        ctx.stroke(arc, with: arcShading(center: p, radius: r, base: base, spread: spread,
-                                         color: meridian(e, a)),
-                   style: StrokeStyle(lineWidth: 1.1, lineCap: .round))
-    }
-
-    /// The room's glow around the listener. Dark when nothing streams.
-    static func drawRoomGlow(_ ctx: GraphicsContext, size: CGSize, light: Double, level: Double, bass: Double) {
-        guard light > 0.01 else { return }
-        let me = RoomLayout.listener.scaled(to: size)
-        let r = size.height * (0.6 + 0.12 * level + 0.06 * bass)
-        ctx.fill(Path(ellipseIn: CGRect(x: me.x - r, y: me.y - r, width: r * 2, height: r * 2)),
-                 with: .radialGradient(Gradient(colors: [
-                    .warmWhite.opacity((0.012 + 0.016 * level) * light), .clear,
-                 ]), center: me, startRadius: 0, endRadius: r))
-    }
+    private static func rimAlpha(_ lit: Double) -> Double { 0.26 + (0.56 - 0.26) * lit }
 }
 
-// MARK: - light ramp, shading, easing
-
-/// Warm light at the source fades to neutral silver at the edge.
-func meridian(_ d: Double, _ alpha: Double) -> Color {
-    let m = pow(min(max(d, 0), 1), 0.62)
-    return Color(red: 0.949 + (0.72 - 0.949) * m,
-                 green: 0.929 + (0.72 - 0.929) * m,
-                 blue: 0.890 + (0.72 - 0.890) * m)
-        .opacity(max(alpha, 0))
-}
-
-/// Brightest where the arc faces the listener, dissolved at both ends, so a
-/// stroke never shows where it starts or stops.
-private func arcShading(center: CGPoint, radius: Double, base: Angle, spread: Angle,
-                        color: Color) -> GraphicsContext.Shading {
-    let a0 = base.radians - spread.radians, a1 = base.radians + spread.radians
-    return .linearGradient(Gradient(stops: [
-        .init(color: color.opacity(0), location: 0),
-        .init(color: color.opacity(0.3), location: 0.18),
-        .init(color: color, location: 0.5),
-        .init(color: color.opacity(0.3), location: 0.82),
-        .init(color: color.opacity(0), location: 1),
-    ]), startPoint: CGPoint(x: center.x + radius * cos(a0), y: center.y + radius * sin(a0)),
-        endPoint: CGPoint(x: center.x + radius * cos(a1), y: center.y + radius * sin(a1)))
-}
+// MARK: - easing
 
 func clamp01(_ x: Double) -> Double { min(max(x, 0), 1) }
 func easeOutCubic(_ x: Double) -> Double { let v = clamp01(x); return 1 - pow(1 - v, 3) }

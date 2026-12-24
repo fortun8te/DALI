@@ -13,7 +13,6 @@ targets:
       - path: Sources/DALI
       - path: Sources/BeamCapture
       - path: Sources/BeamEngine
-      - path: Sources/BeamAppleSender
       - path: chrome-extension
         type: folder
         buildPhase: resources
@@ -24,7 +23,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.fortun8te.dali
         PRODUCT_NAME: DALI
         MARKETING_VERSION: "1.2.0"
-        CURRENT_PROJECT_VERSION: "28"
+        CURRENT_PROJECT_VERSION: "37"
         SWIFT_VERSION: "6.0"
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_STYLE: Manual
