@@ -97,14 +97,9 @@ private struct AlsoPlaying: View {
 private struct WakingCabinet: View {
     let image: NSImage
     let delay: Double
-    @State private var up = false
 
     var body: some View {
-        Image(nsImage: image).resizable()
-            .opacity(up ? 0.6 : 0.08)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true).delay(delay)) { up = true }
-            }
+        Image(nsImage: image).resizable().breathing(true, from: 0.08, to: 0.6, delay: delay)
     }
 }
 

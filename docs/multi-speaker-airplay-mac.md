@@ -33,7 +33,7 @@ You can select AirPlay speakers in different rooms if they are reachable on the 
 
 ## What about YouTube and other video sites?
 
-AirPlay adds audio delay. DALI’s optional Chrome extension holds supported video frames back by the app’s timing estimate. Tests cover YouTube-style players, Shorts, TikTok and Instagram-style feeds, and changing video elements. Protected video and some player modes cannot use the delayed picture. See [video compatibility](../README.md#video-compatibility) for the exact testing scope.
+AirPlay adds audio delay. DALI’s optional Chrome extension holds supported video frames back by the app’s timing estimate. Tests cover YouTube-style players, Shorts, TikTok and Instagram-style feeds, and changing video elements. Protected video and some player modes cannot use the delayed picture. See [video support](../chrome-extension/README.md#video-support) for the exact testing scope.
 
 ## Does DALI turn my Mac into an AirPlay receiver?
 

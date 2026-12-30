@@ -36,7 +36,7 @@ importScripts('beacon.js');
 
 // Bump BUILD on every edit — it is what tells you whether Chrome is running
 // the code you just wrote. Keep it in step with the same constant in content.js.
-const BUILD = '2026-12-03.b';
+const BUILD = '2026-12-30.a';
 
 // Stamp every request with who we are, so the app can show that the extension
 // is really running (its beacon echoes this back as `extensionVersion`).
@@ -367,9 +367,8 @@ function evaluateCut(stopped = false) {
 //
 // The app's panel shows what the room is hearing. The frames map above already
 // knows every playing frame's title, host, live flag and whether the picture
-// is held; this unions them per TAB (an embedded player lives in an iframe,
-// the page title lives in frame 0 — the lowest frame id wins the title, any
-// frame's held/live flag counts) and hands the list to the beacon.
+// is held; this unions them per TAB (the lowest frame that is heard gives the
+// title, any frame's held/live flag counts) and hands the list to the beacon.
 //
 // Re-sent when it changes and every NOW_REASSERT_MS while non-empty, and once
 // more, empty, when the last video stops — the app also expires a stale list
@@ -415,7 +414,7 @@ function fitNow(list) {
   let out = list.map((e) => Object.assign({}, e));
   for (let i = out.length - 1; i >= 0 && enc(out) > NOW_MAX_ENCODED; i--) delete out[i].a;
   for (let i = out.length - 1; i >= 0 && enc(out) > NOW_MAX_ENCODED; i--) {
-    out[i].t = String(out[i].t || '').slice(0, 40);
+    out[i].t = String(out[i].t || '').slice(0, 40).toWellFormed();
   }
   while (out.length > 1 && enc(out) > NOW_MAX_ENCODED) out.pop();
   return out;
@@ -518,6 +517,13 @@ function reinject(why) {
         files: ['content.js'],
         injectImmediately: true
       }).then(() => { n++; }).catch(() => { /* chrome://, web store, no access */ });
+      if (/^https:\/\/([^/]+\.)?whop\.com\//.test(tab.url || '')) {
+        chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          files: ['whop-quality.js'],
+          world: 'MAIN'
+        }).catch(() => { /* no access */ });
+      }
     }
     log('re-injected after', why, '(' + tabs.length + ' tabs tried)');
   }).catch(() => {});

@@ -27,8 +27,9 @@ versions = {
     'content.js VERSION': stamp('content.js', 'VERSION'),
     'content.js BUILD': stamp('content.js', 'BUILD'),
     'background.js BUILD': stamp('background.js', 'BUILD'),
+    'whop-quality.js VERSION': stamp('whop-quality.js', 'VERSION'),
 }
-if versions['content.js VERSION'] != manifest['version']:
+if {versions['content.js VERSION'], versions['whop-quality.js VERSION']} != {manifest['version']}:
     sys.exit('version drift: ' + ', '.join(f'{k}={v}' for k, v in versions.items()))
 if versions['content.js BUILD'] != versions['background.js BUILD']:
     sys.exit('build drift: ' + ', '.join(f'{k}={v}' for k, v in versions.items()))

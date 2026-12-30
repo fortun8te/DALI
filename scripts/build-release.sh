@@ -6,6 +6,12 @@ ROOT="$PWD"
 # Every distributable build must pass app, setup, and browser compatibility checks.
 ./scripts/check.sh
 OUT="${DALI_RELEASE_DIR:-$ROOT/build/distribution}"
+# 26 Dec 2026: an ad-hoc copy loses its macOS permissions at every install, so the local certificate is the
+# default on a Mac that has it. DALI_SIGN_IDENTITY=- still makes an ad-hoc build.
+LOCAL_IDENTITY='Superapp Local Signing'
+if [ -z "${DALI_SIGN_IDENTITY:-}" ] && security find-identity -p codesigning | grep "\"$LOCAL_IDENTITY\"" >/dev/null; then
+  DALI_SIGN_IDENTITY="$LOCAL_IDENTITY"
+fi
 IDENTITY="${DALI_SIGN_IDENTITY:--}"
 ARCH="${DALI_ARCH:-arm64}"
 mkdir -p "$OUT"
@@ -19,6 +25,19 @@ python3 scripts/tests/engine-packaging.py
 for binary in vendor/owntone/owntone vendor/owntone/lib/*.dylib vendor/owntone/lib/*.so; do
   lipo "$binary" -verify_arch "$ARCH" || { echo "Missing $ARCH in $binary"; exit 1; }
 done
+# The app promises macOS 15. A library built for a newer macOS stops the engine from starting on 15.
+APP_MINOS=$(sed -n 's/.*macOS: "\([0-9.]*\)".*/\1/p' project.yml | head -1)
+[ -n "$APP_MINOS" ] || { echo 'No macOS deployment target in project.yml'; exit 1; }
+TOO_NEW=''
+for binary in vendor/owntone/owntone vendor/owntone/lib/*.dylib vendor/owntone/lib/*.so; do
+  minos=$(vtool -arch "$ARCH" -show-build "$binary" | awk '!done && ($1 == "minos" || $1 == "version") { print $2; done = 1 }')
+  [ "$(printf '%s\n%s\n' "$APP_MINOS" "$minos" | sort -V | tail -1)" = "$APP_MINOS" ] || TOO_NEW+="  $(basename "$binary") needs macOS $minos"$'\n'
+done
+if [ -n "$TOO_NEW" ]; then
+  printf 'The app says macOS %s, but these bundled files need a newer one:\n%s' "$APP_MINOS" "$TOO_NEW"
+  if [[ "$IDENTITY" == 'Developer ID Application:'* ]]; then exit 1; fi
+  echo 'Fine for this Mac. Do not hand this build to anyone on an older macOS.'
+fi
 xcodegen generate
 xcodebuild -project DALI.xcodeproj -scheme DALI -configuration Release \
   -destination 'platform=macOS' ARCHS="$ARCH" ONLY_ACTIVE_ARCH=YES \
@@ -45,7 +64,8 @@ if [ -d licenses ]; then cp -R licenses "$APP/Contents/Resources/ThirdPartyLicen
 # (verified 2026-12-06: the owntone helper crash-looped at launch until the
 # runtime flag was dropped from the ad-hoc signature).
 SIGN_ARGS=(--force --sign "$IDENTITY")
-if [ "$IDENTITY" != '-' ]; then SIGN_ARGS+=(--options runtime --timestamp); fi
+# A local certificate has no Team ID either, so it gets no hardened runtime for the same reason.
+if [[ "$IDENTITY" == 'Developer ID Application:'* ]]; then SIGN_ARGS+=(--options runtime --timestamp); fi
 for binary in "$APP/Contents/Helpers/owntone/lib/"*.dylib "$APP/Contents/Helpers/owntone/lib/"*.so "$APP/Contents/Helpers/owntone/owntone"; do
   codesign "${SIGN_ARGS[@]}" "$binary"
 done

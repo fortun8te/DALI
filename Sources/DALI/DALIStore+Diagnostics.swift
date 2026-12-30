@@ -1,9 +1,5 @@
 import AVFoundation
-import CoreWLAN
 import Foundation
-import Network
-import Observation
-import SwiftUI
 import SystemConfiguration
 
 @MainActor
@@ -28,8 +24,7 @@ extension DALIStore {
     var isCircleTesting: Bool { circleRunning }
     var isFaderTesting: Bool { roomFader != nil && !circleRunning }
     var canTestSpeakers: Bool {
-        phase == .streaming && !playerMode && source != .spotify
-            && syncCheck != .listening
+        phase == .streaming && syncCheck != .listening
     }
 
     // MARK: lip-sync check
@@ -280,21 +275,13 @@ extension DALIStore {
     func restartForPlacement() {
         let reason = "placement changed"
         dlog("\(reason) -> restarting the stream")
-        let player = playerMode
-        let wasPlaying = isPlaying
-        if player { stopPlayback() } else { stopStream() }
+        stopStream()
         let generation = streamGeneration
         Task { @MainActor in
             await teardownTask?.value
             await ensureChannelMix()
-            guard streamGeneration == generation, phase == .idle, !engineReleased,
-                  playerMode == player else { return }
-            if player {
-                playToRoom { api in
-                    try await api.play()
-                    if !wasPlaying { try await api.pause() }
-                }
-            } else { startStream(reason: reason) }
+            guard streamGeneration == generation, phase == .idle else { return }
+            startStream(reason: reason)
         }
     }
 
@@ -307,7 +294,6 @@ extension DALIStore {
     }
 
     func rank(_ k: RoomSpeaker.Kind) -> Int { k == .front ? 0 : k == .back ? 1 : 2 }
-
 
     func hostName() -> String {
         if let c = hostNameCache, Date().timeIntervalSince(c.at) < 300 { return c.name }

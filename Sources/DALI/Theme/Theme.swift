@@ -12,7 +12,6 @@ extension Color {
     }
 
     static let ink = Color(hex: 0x030304)
-    static let surface = Color(hex: 0x141518)
     static let raised = Color(hex: 0x1B1C20)
     static let accentBlue = Color(hex: 0x4C8DFF)
     static let amber = Color(hex: 0xF5A524)
@@ -30,10 +29,6 @@ extension Color {
     static let paper38 = paper.opacity(0.38)
     static let hairline = Color.white.opacity(0.08)
     static let warmWhite = Color(hex: 0xF2EDE3)
-
-    // Legacy aliases (VideoMode.swift)
-    static let paper60 = paper62
-    static let paper35 = paper38
 }
 
 extension NSColor {
@@ -70,16 +65,12 @@ extension Font {
     static let body13 = Font.system(size: 13, weight: .regular)
     static let body13Medium = Font.system(size: 13, weight: .medium)
     static let emphasis = Font.system(size: 15, weight: .semibold)
-    static let section = Font.system(size: 22, weight: .semibold)
     static let readout = Font.system(size: 13, weight: .regular).monospacedDigit()
 
     private static let wordmarkFace = ["Tiempos Headline", "NewYork"].first { NSFont(name: $0, size: 22) != nil }
     static func wordmark(_ size: CGFloat = 22) -> Font {
         wordmarkFace.map { .custom($0, size: size) } ?? .system(size: size, weight: .regular, design: .serif)
     }
-
-    static let bodyBase = body13
-    static let badge = caption
 }
 
 func safeInt(_ x: Double) -> Int {
@@ -93,7 +84,6 @@ enum Motion {
     /// Text and card swaps: slow enough to read as a change, not a flicker.
     static let swap = Animation.easeInOut(duration: 0.22)
     static let grab = Animation.spring(response: 0.24, dampingFraction: 0.7)
-    static let pulse = Animation.easeInOut(duration: 1.2).repeatForever(autoreverses: true)
     static func respecting(_ reduce: Bool, _ animation: Animation = spring) -> Animation? { reduce ? nil : animation }
 }
 
@@ -281,39 +271,126 @@ struct GlassSwitch: View {
 
 struct ConnectingSheen: View {
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { tl in
-            GeometryReader { geo in
-                let phase = (tl.date.timeIntervalSinceReferenceDate / 1.7).truncatingRemainder(dividingBy: 1)
-                let band = geo.size.width * 0.55
-                LinearGradient(colors: [.white.opacity(0), Color.bloomHighlight.opacity(0.13), .white.opacity(0)],
-                               startPoint: .leading, endPoint: .trailing)
-                    .frame(width: band)
-                    .offset(x: -band + (geo.size.width + band) * phase)
-            }
+        Sheen()
+            .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    /// The band slides in the screen's own time; the app does nothing per frame.
+    private struct Sheen: NSViewRepresentable {
+        func makeNSView(context: Context) -> SheenView { SheenView() }
+        func updateNSView(_ view: SheenView, context: Context) {}
+    }
+
+    private final class SheenView: NSView {
+        private let band = CAGradientLayer()
+        private var token: NSObjectProtocol?
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            let light = NSColor(Color.bloomHighlight).withAlphaComponent(0.13)
+            band.colors = [light.withAlphaComponent(0).cgColor, light.cgColor, light.withAlphaComponent(0).cgColor]
+            band.startPoint = CGPoint(x: 0, y: 0.5); band.endPoint = CGPoint(x: 1, y: 0.5)
+            layer?.addSublayer(band)
         }
-        .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        .allowsHitTesting(false).accessibilityHidden(true)
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func layout() { super.layout(); apply() }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let token { NotificationCenter.default.removeObserver(token) }
+            token = window.map { NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: $0, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.apply() }
+            } }
+            apply()
+        }
+
+        private func apply() {
+            let size = bounds.size, w = size.width * 0.55
+            band.removeAnimation(forKey: "sheen")
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            band.frame = CGRect(x: -w, y: 0, width: w, height: size.height)
+            CATransaction.commit()
+            guard size.width > 1, window?.occlusionState.contains(.visible) == true else { return }
+            let a = CABasicAnimation(keyPath: "position.x")
+            a.fromValue = -w / 2; a.toValue = size.width + w / 2
+            a.duration = 1.7; a.repeatCount = .infinity
+            a.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            band.add(a, forKey: "sheen")
+        }
     }
 }
 
 // MARK: - Status, Sliders & Settings Group
 
+/// A slow breath that the screen itself plays, so the app sleeps while it runs.
+/// The same thing as a repeating SwiftUI animation redrew the whole window at the
+/// screen's full rate, a fifth of a core, also while covered, and could outlive its state.
+private struct Breathing<Content: View>: NSViewRepresentable {
+    let on: Bool, from: Double, to: Double, delay: Double
+    let content: Content
+
+    func makeNSView(context: Context) -> BreathingView<Content> { BreathingView(rootView: content) }
+    func updateNSView(_ view: BreathingView<Content>, context: Context) {
+        view.rootView = content
+        view.breath = on ? .init(from: from, to: to, delay: delay) : nil
+    }
+}
+
+private final class BreathingView<Content: View>: NSHostingView<Content> {
+    struct Breath: Equatable { let from: Double, to: Double, delay: Double }
+    var breath: Breath? { didSet { if breath != oldValue { apply() } } }
+    private var token: NSObjectProtocol?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let token { NotificationCenter.default.removeObserver(token) }
+        token = window.map { NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: $0, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.apply() }
+        } }
+        clipsToBounds = false
+        apply()
+    }
+
+    /// Nothing breathes in a window nobody can see.
+    private func apply() {
+        wantsLayer = true
+        layer?.removeAnimation(forKey: "breath")
+        guard let breath, let layer, window?.occlusionState.contains(.visible) == true else { return }
+        let a = CABasicAnimation(keyPath: "opacity")
+        a.fromValue = breath.from; a.toValue = breath.to
+        a.duration = 1.2; a.autoreverses = true; a.repeatCount = .infinity
+        a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        a.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + breath.delay
+        a.fillMode = .backwards
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
+        layer.add(a, forKey: "breath")
+    }
+}
+
+extension View {
+    /// Fills the space it is given, so give a small view its own frame.
+    func breathing(_ on: Bool, from: Double, to: Double, delay: Double = 0) -> some View {
+        Breathing(on: on, from: from, to: to, delay: delay, content: self)
+    }
+}
+
 struct StatusDot: View {
     enum Tone: Equatable { case live, idle, trouble }
     var tone: Tone
     var pulsing = false
-    @State private var dim = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let color: Color = tone == .live ? .accentBlue : tone == .trouble ? .amber : .paper38
         Circle().fill(color).frame(width: 6, height: 6)
             .shadow(color: tone == .idle ? .clear : color.opacity(0.52), radius: 3)
-            .opacity(dim ? 0.4 : 1)
             .animation(Motion.fade, value: tone)
-            .onChange(of: pulsing && !reduceMotion, initial: true) { _, now in
-                withAnimation(now && !reduceMotion ? Motion.pulse : Motion.fade) { dim = now && !reduceMotion }
-            }
+            .breathing(pulsing && !reduceMotion, from: 1, to: 0.4)
+            .frame(width: 6, height: 6)
             .accessibilityHidden(true)
     }
 }

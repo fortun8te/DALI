@@ -4,8 +4,7 @@ import Foundation
 // Production CallRouter, AmpInput and VideoMode against a fake amp on this Mac and fake output devices.
 @MainActor final class DALIStore {
     enum Phase { case idle, starting, streaming; var isOn: Bool { self != .idle } }
-    enum RoomMode { case mirror, player }
-    var phase = Phase.streaming, mode = RoomMode.mirror, roomDelaySec = 0.95, log: [String] = []
+    var phase = Phase.streaming, roomDelaySec = 0.95, log: [String] = []
     let videoMode: VideoModeState
     init(_ v: VideoModeState) { videoMode = v }
     var isVideoMode: Bool { videoMode.isActive }
@@ -77,11 +76,6 @@ final class Box: @unchecked Sendable { var live: String? }
             _ = await ask("reset?stubborn=6&volume=30"); let (r, s, d, b) = world(); b.live = "us.zoom.xos"
             while s.phase != .idle { await run(r, s, 0.2) }; s.startStream(reason: "user"); await run(r, s, 7)
             expect(s.phase == .streaming && d.current == "BuiltInSpeakerDevice", "play pressed during the switch: the room wins"); expect(await ask("state") == "AirPlay 30", "and the amp is left alone")
-        }
-        do { // player mode chosen during the call
-            _ = await ask("reset?stubborn=0&volume=30"); let (r, s, d, b) = world(); b.live = "us.zoom.xos"; await wire(r, s)
-            s.mode = .player; b.live = nil; await run(r, s, 16)
-            expect(d.current == "BuiltInSpeakerDevice" && s.phase == .idle, "player mode: output back, no stream started")
         }
         do { // AirPods
             let (r, s, d, b) = world(); d.current = "pods"; b.live = "us.zoom.xos"; await run(r, s, 1.6)

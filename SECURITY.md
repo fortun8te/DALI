@@ -4,4 +4,4 @@ DALI is a preview project. Please report security issues through GitHub private 
 
 The browser bridge listens on the loopback interface. It accepts status requests and restricts playback-control requests to extension clients. It does not provide access to files, shell commands, or account credentials. It is not a security boundary against other software already running on your Mac.
 
-The audio engine communicates with speakers on your local network. Use a trusted network. Release checks and remaining distribution requirements are documented in docs/releasing.md.
+The audio engine communicates with speakers on your local network. Use a trusted network. Release checks and remaining distribution requirements are in [docs/releasing.md](docs/releasing.md).

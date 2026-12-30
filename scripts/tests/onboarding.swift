@@ -59,6 +59,22 @@ struct OnboardingRegression {
         try ExtensionInstaller.install(from: source, to: destination)
         let updated = try String(contentsOf: destination.appendingPathComponent("content.js"), encoding: .utf8)
         expect(updated == "// content 2", "updated files replace the stable folder")
+        // Every file the real manifest names has to arrive, or Chrome refuses the extension.
+        let real = URL(fileURLWithPath: "chrome-extension"), copy = root.appendingPathComponent("real/ChromeExtension")
+        try ExtensionInstaller.install(from: real, to: copy)
+        let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: real.appendingPathComponent("manifest.json"))) as! [String: Any]
+        let declared = (manifest["content_scripts"] as! [[String: Any]]).flatMap { $0["js"] as! [String] }
+            + Array((manifest["icons"] as! [String: String]).values) + ["background.js", "beacon.js"]
+        for name in declared {
+            expect(FileManager.default.contentsEqual(atPath: real.appendingPathComponent(name).path,
+                                                     andPath: copy.appendingPathComponent(name).path), "\(name) is installed")
+        }
+        expect(!FileManager.default.fileExists(atPath: copy.appendingPathComponent("tools").path), "test tools are not installed")
+        try write("manifest.json", #"{"manifest_version":3,"version":"1.0.1","content_scripts":[{"js":["content.js","gone.js"]}]}"#)
+        do {
+            try ExtensionInstaller.install(from: source, to: destination)
+            fatalError("manifest with a missing file accepted")
+        } catch ExtensionInstaller.InstallError.invalidManifest {}
         try write("manifest.json", "invalid")
         do {
             try ExtensionInstaller.install(from: source, to: destination)

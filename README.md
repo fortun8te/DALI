@@ -23,10 +23,11 @@ The optional Chrome extension delays HTML video (YouTube, TikTok, Instagram Reel
 ## Links
 
 - [Setup guide](docs/getting-started.md) · [Build from source](docs/building.md) · [Compatibility tests](docs/compatibility.md)
+- [Contributing](CONTRIBUTING.md) · [Audio engine](docs/engine.md) · [Room volume](docs/volume.md) · [Testing](docs/testing.md)
 - [Privacy](PRIVACY.md) · [Report an issue](https://github.com/fortun8te/dali/issues) · [Speaker compatibility report](https://github.com/fortun8te/dali/issues/new?template=speaker-compatibility.md)
 
 ## License
 
-The DALI app and extension are MIT licensed. The bundled [OwnTone](https://github.com/owntone/owntone-server) engine (`third_party/owntone`) and other dependencies keep their own licenses.
+The DALI app and extension are MIT licensed. The bundled [OwnTone](https://github.com/owntone/owntone-server) engine (`third_party/owntone`) and other dependencies keep their own licenses. See [NOTICE](NOTICE).
 
 DALI is an independent project and is not affiliated with DALI Speakers, Apple, Google, YouTube, TikTok or Instagram.

@@ -1,10 +1,7 @@
-import AVFoundation
-import CoreWLAN
+import AppKit
+import CoreAudio
 import Foundation
 import Network
-import Observation
-import SwiftUI
-import SystemConfiguration
 
 @MainActor
 extension DALIStore {
@@ -41,10 +38,6 @@ extension DALIStore {
         }
     }
 
-    func sessionSpeakerSummary() -> String {
-        speakers.filter { $0.enabled }.map { "\($0.name)" }.joined(separator: "+")
-    }
-
     func recordFlight() async {
         let generation = streamGeneration
         let f = capture.readMetrics()
@@ -79,7 +72,7 @@ extension DALIStore {
         if nowPlaying.defersBackgroundWork != deferBackgroundWork {
             nowPlaying.defersBackgroundWork = deferBackgroundWork
         }
-        if !playerMode, !resumeInFlight,
+        if !resumeInFlight,
            backlogMonitor.update(dt: f.intervalSec, pendingBytes: f.pending,
                                  playing: busy ? nil : ps.map { $0.state == "play" }) {
             let queued = String(format: "%.2f", Double(f.pending) / LatencyBacklogMonitor.bytesPerSecond)
@@ -179,7 +172,6 @@ extension DALIStore {
         }
     }
 
-
     func rebuildTapSerialized(generation: Int) async -> Bool? {
         while captureRebuildGeneration == generation {
             try? await Task.sleep(nanoseconds: 50_000_000)
@@ -265,11 +257,9 @@ extension DALIStore {
         phase = .error("Mac audio capture stopped.")
     }
 
-
     var front: RoomSpeaker? { speakers.first { $0.kind == .front } }
     var back: RoomSpeaker?  { speakers.first { $0.kind == .back } }
     var extras: [RoomSpeaker] { speakers.filter { $0.kind == .extra } }
-    var liveCount: Int { speakers.filter { $0.enabled }.count }
 
     func setPlacement(_ kind: RoomSpeaker.Kind, for speaker: RoomSpeaker?) {
         guard kind != .extra else { return }
@@ -298,10 +288,7 @@ extension DALIStore {
         }
     }
 
-
     // MARK: the big switch
-
-
 
     func settleAfterTeardown(gen: Int) async {
         let minSettle = 2.5, maxWait = 6.0
@@ -332,18 +319,11 @@ extension DALIStore {
         guard case .error = phase else { return }
         phase = .idle
         dlog("retry after error")
-        switch mode {
-        case .mirror: startStream(reason: "retry after error")
-        case .player: shuffleAll()
-        }
+        startStream(reason: "retry after error")
     }
 
     func startStream(reason: String = "user") {
         guard backendEnabled else { return }
-        guard !engineReleased else {
-            dlog("start ignored (\(reason)): the engine is released to the Apple AirPlay sender")
-            return
-        }
         guard !phase.isOn else {
             dlog("start ignored (\(reason)): already \(phase == .streaming ? "streaming" : "starting")")
             return
@@ -368,8 +348,8 @@ extension DALIStore {
                     try context.check()
                     try await Task.sleep(for: .milliseconds(250))
                 }
-                let wanted = Self.savedStartBufferMs()
-                if wanted > self.config.startBufferMs, !self.engineReleased {
+                let wanted = self.savedStartBufferMs()
+                if wanted > self.config.startBufferMs {
                     self.dlog("raising the buffer \(self.config.startBufferMs) -> \(wanted) ms: restarting the engine first")
                     self.config = OwnToneConfig(rootDir: self.config.rootDir, startBufferMs: wanted)
                     await self.supervisor.updateConfig(self.config)
@@ -385,9 +365,6 @@ extension DALIStore {
                     self.lastEngineStartAt = Date()
                 }
                 try context.check()
-                let ptpAvailable = await self.supervisor.ptpAvailable
-                try context.check()
-                self.ptpDegraded = !ptpAvailable
                 await precedingTeardown?.value
                 try context.check()
                 await self.refreshSpeakers()
@@ -414,7 +391,7 @@ extension DALIStore {
                 self.updateVolumeIntent()
                 return RoomSessionController.Plan(speakers: chosen.map {
                     RoomSessionController.Speaker(id: $0.id, name: $0.name)
-                }, allowsCaptureReset: sessionSource != .spotify)
+                })
             },
             isCurrent: { self.phase == .starting && self.streamGeneration == gen },
             settle: { context in
@@ -428,17 +405,6 @@ extension DALIStore {
                 for id in ids { try await self.silenceOutput(id) }
             },
             startCapture: { context in
-                guard await self.stopSpotify() else {
-                    throw BeamAPIError(what: "The previous Spotify audio producer did not exit. Retry after it has stopped.")
-                }
-                try context.check()
-                if sessionSource == .spotify {
-                    try await self.startSpotifyIfNeeded(context: context)
-                    try context.check()
-                    let direct = await self.spotifySupervisor.isLibrespotAvailable
-                    try context.check()
-                    if direct { return }
-                }
                 self.applyMasterGain()
                 try context.check()
                 try await self.capture.startAsync(fifoPath: self.config.pipePath.path,
@@ -510,7 +476,6 @@ extension DALIStore {
         dlog("startup recovery \(event.step): not ready yet: \(names.joined(separator: ", "))")
     }
 
-
     func enqueueSessionTeardown() {
         lastTeardownAt = Date()
         capture.stop()
@@ -519,7 +484,6 @@ extension DALIStore {
         teardownTask = Task {
             await previousTeardown?.value
             await sessionCleanup.value
-            await stopSpotify()
             try? await api.stop()
             try? await api.setOutputs(ids: [])
             await supervisor.setResumePlayback(false)
@@ -552,249 +516,11 @@ extension DALIStore {
         aiHealth(["phase": "idle", "status": "stopped"])
     }
 
-    // MARK: Spotify Connect
-    func startSpotifyIfNeeded(context: RoomSessionController.Context) async throws {
-        try context.check()
-        dlog("Spotify Connect starting")
-        try await spotifySupervisor.start()
-        try context.check()
-        if await spotifySupervisor.state == .running {
-            try context.check()
-            dlog("Spotify Connect ready")
-        }
-    }
-
-    @discardableResult
-    func stopSpotify() async -> Bool {
-        let stopped = await spotifySupervisor.stopConfirmed()
-        dlog(stopped ? "Spotify Connect stopped" : "Spotify producer shutdown not confirmed")
-        return stopped
-    }
-
     func markHealth(of ids: [String], _ h: RoomSpeaker.Health) {
         for i in speakers.indices where ids.contains(speakers[i].id) {
             speakers[i].health = h
         }
     }
-
-    // MARK: player model (sourced audio -> both rooms, no capture)
-
-    enum RoomMode: String, Hashable { case mirror, player }
-    var playerMode: Bool { mode == .player }
-
-    func loadLibrary() async {
-        guard backendEnabled else { return }
-        guard !Self.isPreview else { return }
-        guard await api.isUp() else { return }
-        library = (try? await api.albums()) ?? []
-    }
-
-    func bigButtonTapped() {
-        switch mode {
-        case .mirror:
-            toggleStream()   // capture system audio (Chrome and everything)
-        case .player:
-            switch phase {
-            case .idle:      shuffleAll()
-            case .streaming: togglePlayPause()
-            case .starting: stopPlayback()
-            case .error: break
-            }
-        }
-    }
-
-    func shuffleAll() {
-        playToRoom { try await $0.playExpression("media_kind is music", shuffle: true) }
-    }
-
-    func play(_ album: LibraryAlbum) {
-        playToRoom { try await $0.playUris(album.uri) }
-    }
-
-    func prepareRoom(current: @MainActor () -> Bool) async -> Bool {
-        guard current() else { return false }
-        if await !api.isUp() {
-            guard current() else { return false }
-            try? await supervisor.start()
-        }
-        guard current() else { return false }
-        await refreshSpeakers()
-        guard current() else { return false }
-        await ensureChannelMix()
-        guard current() else { return false }
-        let chosen = sessionSpeakers()
-        guard chosen.contains(where: \.enabled) else {
-            phase = .error("Choose an available speaker in Settings → Room.")
-            return false
-        }
-        for speaker in chosen { sessionMembership.retain(speaker.name) }
-        markHealth(of: chosen.map(\.id), .connecting)
-        updateVolumeIntent()
-        return current()
-    }
-
-    func playToRoom(_ start: @escaping (BeamAPI) async throws -> Void) {
-        guard backendEnabled, playerMode else { return }
-        guard !startingPlayback else { return }
-        streamGeneration += 1
-        playerCommandGeneration += 1
-        let command = playerCommandGeneration
-        let stream = streamGeneration
-        let precedingTeardown = teardownTask
-        startingPlayback = true
-        phase = .starting
-        Task {
-            defer { if command == playerCommandGeneration { startingPlayback = false } }
-            @MainActor func current() -> Bool {
-                playerMode && command == playerCommandGeneration && stream == streamGeneration && phase == .starting
-            }
-            guard current() else { return }
-            await precedingTeardown?.value
-            guard current() else { return }
-            let producerStopped = await stopSpotify()
-            guard current() else { return }
-            guard producerStopped else {
-                phase = .error("The previous Spotify audio producer did not exit. Retry after it has stopped.")
-                return
-            }
-            guard await prepareRoom(current: current), current() else { return }
-            await settleAfterTeardown(gen: stream)
-            guard current() else { return }
-            do {
-                let ids = sessionSpeakers().map(\.id)
-                try await api.setOutputs(ids: ids)
-                guard current() else { return }
-                for id in ids {
-                    try await silenceOutput(id)
-                    guard current() else { return }
-                }
-                try await start(api)
-            }
-            catch {
-                guard current() else { return }
-                markHealth(of: sessionSpeakers().map(\.id), .off)
-                phase = .error("Could not start playback.\n\(error)")
-                return
-            }
-            guard current() else { return }
-            do { try await api.setOutputs(ids: sessionSpeakers().map(\.id)) }
-            catch {
-                guard current() else { return }
-                phase = .error("Could not select the room speakers.\n\(error.localizedDescription)")
-                return
-            }
-            guard current() else { return }
-            let ids = Set(sessionSpeakers().map(\.id))
-            let missing = await awaitOutputsReady(ids: ids, timeoutMs: 8_000)
-            guard current() else { return }
-            guard missing.count < ids.count else {
-                markHealth(of: Array(missing), .trouble)
-                phase = .error("The room's speakers did not connect.")
-                return
-            }
-            hasQueue = true
-            isPlaying = true
-            phase = .streaming
-            markHealth(of: Array(ids.subtracting(missing)), .live)
-            markHealth(of: Array(missing), .trouble)
-            dlog("player: started -> \(sessionSpeakers().map(\.name).joined(separator: ", "))")
-            startHealthLoop()
-            startNowPlayingLoop()
-            await fadeIn()
-        }
-    }
-
-    func togglePlayPause() {
-        if !hasQueue { shuffleAll(); return }
-        issuePlayerPlaybackCommand(shouldPlay: !isPlaying)
-    }
-
-    func issuePlayerPlaybackCommand(shouldPlay: Bool) {
-        playerCommandGeneration += 1
-        let command = playerCommandGeneration
-        let previous = isPlaying
-        let stream = streamGeneration
-        nowTask?.cancel(); nowTask = nil
-        isPlaying = shouldPlay
-        if !shouldPlay {
-            audioLevel = 0; bassLevel = 0; trebleLevel = 0; midLevel = 0; spectrum = []
-        }
-        Task { @MainActor in
-            guard playerMode, command == playerCommandGeneration,
-                  stream == streamGeneration, phase == .streaming else { return }
-            do {
-                if shouldPlay { try await api.play() }
-                else { try await api.pause() }
-                guard command == playerCommandGeneration,
-                      stream == streamGeneration,
-                      phase == .streaming else { return }
-                if shouldPlay { startNowPlayingLoop() }
-            } catch {
-                guard command == playerCommandGeneration,
-                      stream == streamGeneration,
-                      phase == .streaming else { return }
-                isPlaying = previous
-                startNowPlayingLoop()
-                dlog("player \(shouldPlay ? "resume" : "pause") failed: \(error)")
-            }
-        }
-    }
-
-    func next()     { Task { try? await api.next() } }
-    func previous() { Task { try? await api.previous() } }
-
-    func stopPlayback() {
-        cancelPendingWake()
-        guard backendEnabled else { phase = .idle; return }
-        streamGeneration += 1
-        playerCommandGeneration += 1
-        _ = api.invalidateSession()
-        startingPlayback = false
-        nowTask?.cancel(); nowTask = nil
-        healthTask?.cancel()
-        networkSettleTask?.cancel(); networkSettleTask = nil
-        fading = false
-        resetCutState()
-        isPlaying = false; hasQueue = false; phase = .idle
-        nowTitle = ""; nowArtist = ""; nowProgress = 0; audioLevel = 0
-        for i in speakers.indices { speakers[i].health = .off }
-        dlog("player: stopped by user")
-        aiHealth(["phase": "idle", "status": "stopped", "mode": "player"])
-    }
-
-    func startNowPlayingLoop() {
-        nowTask?.cancel()
-        nowTask = Task {
-            var metaItemID: Int?
-            var metaLengthMs: Int?
-            while !Task.isCancelled && phase == .streaming {
-                if let ps = try? await api.playerState(), !Task.isCancelled {
-                    let playing = (ps.state == "play")
-                    if isPlaying != playing { isPlaying = playing }
-                    if let itemID = ps.item_id, itemID != metaItemID,
-                       let items = try? await api.queue(), !Task.isCancelled,
-                       let cur = items.first(where: { $0.id == itemID }) {
-                        metaItemID = itemID
-                        metaLengthMs = cur.length_ms
-                        nowTitle = cur.title ?? ""
-                        nowArtist = cur.artist ?? ""
-                    }
-                    if let len = ps.item_length_ms ?? metaLengthMs, len > 0,
-                       let p = ps.item_progress_ms {
-                        let progress = min(1, max(0, Double(p) / Double(len)))
-                        if progress != nowProgress { nowProgress = progress }
-                    }
-                }
-                let a = isPlaying ? 0.5 : 0, b = isPlaying ? 0.4 : 0, t = isPlaying ? 0.3 : 0
-                if audioLevel != a { audioLevel = a }
-                if bassLevel != b { bassLevel = b }
-                if trebleLevel != t { trebleLevel = t }
-                try? await Task.sleep(nanoseconds: 700_000_000)
-            }
-            audioLevel = 0; bassLevel = 0; trebleLevel = 0; midLevel = 0; spectrum = []
-        }
-    }
-
 
     // MARK: wedge recovery
 
@@ -863,8 +589,6 @@ extension DALIStore {
     func noteEngineAPIFailure(_ endpoint: String) async {
         apiDeadStrikes += 1
         dlog("\(endpoint) query failed (\(apiDeadStrikes)) -> engine unreachable")
-        if apiDeadStrikes == 1 {
-        }
         markHealth(of: speakers.filter(\.enabled).map(\.id), .connecting)
         let now = Date()
         if apiDeadSince == nil { apiDeadSince = now }
@@ -890,7 +614,6 @@ extension DALIStore {
         recoveryCooldownUntil.removeAll()
         recoveryFailCounts.removeAll()
         healthPollDeferrals = 0
-        lastWriteReportAt = Date(); lastWriteReportTotal = api.totalWrites
         resumeFailStreak = 0; resumeCooldownUntil = .distantPast
         healthTask = Task {
             while !Task.isCancelled && phase == .streaming {
@@ -898,7 +621,7 @@ extension DALIStore {
                 guard !Task.isCancelled, phase == .streaming else { break }
                 if case .app(let pid, _) = source, kill(pid, 0) != 0 {
                     dlog("source app pid \(pid) gone -> All audio")
-                    source = .system
+                    chosenAppQuit()
                 }
 
                 let starvedSec = capture.callbackExpectation.secondsMissingExpectedBuffer
@@ -909,7 +632,6 @@ extension DALIStore {
                 }
 
                 if resumeInFlight { continue }
-                reportEngineWrites()
                 if (pushInFlight || Date().timeIntervalSince(lastVolumeWriteAt) < 2),
                    healthPollDeferrals < 2 {
                     healthPollDeferrals += 1
@@ -922,8 +644,7 @@ extension DALIStore {
                     await noteEngineAPIFailure("player")
                     continue
                 }
-                let intendPlaying = !playerMode || isPlaying
-                if st.state != "play" && intendPlaying {
+                if st.state != "play" {
                     notPlayStrikes += 1
                     progressStallStrikes = 0; lastProgressMs = nil
                     if notPlayStrikes >= 2, Date() >= resumeCooldownUntil {
@@ -934,7 +655,7 @@ extension DALIStore {
                     }
                 } else {
                     notPlayStrikes = 0
-                    if intendPlaying, st.state == "play", let p = st.item_progress_ms {
+                    if let p = st.item_progress_ms {
                         if let last = lastProgressMs, p <= last {
                             progressStallStrikes += 1
                         } else {
@@ -1013,7 +734,7 @@ extension DALIStore {
                 guard let self else { return }
                 guard !self.phase.isOn else { continue }
                 guard let st = try? await self.api.playerState(), st.state == "play",
-                      !self.phase.isOn, !self.startingPlayback else { continue }
+                      !self.phase.isOn else { continue }
                 self.dlog("idle guard: engine is playing while DALI is idle -> stopping it")
                 try? await self.api.stop()
             }
@@ -1033,9 +754,6 @@ extension DALIStore {
 
     struct SleepResume {
         let generation: Int
-        let mode: RoomMode
-        let hadQueue: Bool
-        let wasPlaying: Bool
     }
     var hasPendingWake: Bool { sleepResume != nil || wakeTask != nil }
 
@@ -1049,11 +767,12 @@ extension DALIStore {
             wakeTask?.cancel(); wakeTask = nil; wakeTaskID = nil
             return
         }
-        let savedMode = mode, queued = hasQueue, playing = isPlaying
-        if playerMode { stopPlayback() } else { stopStream() }
-        sleepResume = SleepResume(generation: streamGeneration, mode: savedMode,
-                                  hadQueue: queued, wasPlaying: playing)
+        stopStream()
+        sleepResume = SleepResume(generation: streamGeneration)
     }
+
+    /// Wi-Fi can take far longer than a few seconds to come back after sleep. Pressing play or stop ends the wait.
+    static let wakeNetworkTimeoutMs = 180_000
 
     func handleSystemWake() {
         guard let resume = sleepResume, wakeTask == nil else { return }
@@ -1066,18 +785,14 @@ extension DALIStore {
                     self.sleepResume = nil; self.wakeTask = nil; self.wakeTaskID = nil
                 }
             }
-            await self.awaitNetwork()
+            await self.awaitNetwork(timeoutMs: Self.wakeNetworkTimeoutMs)
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            guard !Task.isCancelled, self.pathSatisfied, self.phase == .idle,
-                  self.streamGeneration == resume.generation, self.mode == resume.mode else { return }
-            if resume.mode == .player {
-                self.hasQueue = resume.hadQueue
-                if resume.hadQueue && resume.wasPlaying {
-                    self.playToRoom { try await $0.play() }
-                }
-            } else {
-                self.startStream(reason: "wake")
+            guard !Task.isCancelled, self.phase == .idle, self.streamGeneration == resume.generation else { return }
+            guard self.pathSatisfied else {
+                self.dlog("woke up without a network; the room stays off")
+                return
             }
+            self.startStream(reason: "wake")
         }
     }
 
@@ -1092,8 +807,6 @@ extension DALIStore {
     }
 
     // MARK: network resilience
-
-
 
     func observeNetwork() {
         let monitor = NWPathMonitor()
@@ -1144,11 +857,9 @@ extension DALIStore {
     /// wanted pair is playing, the health loop can repair its missing peer.
     func needsNetworkReplay(generation: Int, readOutputs: () async throws -> [Output],
                             readPlayer: () async throws -> String, settle: () async -> Void) async -> Bool {
-        let command = playerCommandGeneration
         let recovery = lastRecoveryActivityAt
         func current() -> Bool {
             streamIsCurrent(generation) && pathSatisfied && !resumeInFlight && speakerRecoveryInFlight.isEmpty
-                && command == playerCommandGeneration && (!playerMode || isPlaying)
                 && recovery == lastRecoveryActivityAt && Date() >= resumeCooldownUntil
         }
         for sample in 0...1 {
@@ -1160,7 +871,6 @@ extension DALIStore {
             let wanted = speakers.filter { $0.enabled && $0.available }
             guard !wanted.isEmpty else { return false }
             if state == "play", wanted.contains(where: { readyOutputIDs.contains($0.id) }) { return false }
-            if playerMode && state == "pause" { return false }
         }
         return true
     }

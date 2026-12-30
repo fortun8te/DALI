@@ -1,10 +1,10 @@
 #!/bin/bash
 # Render Assets/AppIcon.svg to Assets/AppIcon.iconset/*.png and Assets/AppIcon.icns.
-# SVG filters need a real browser: drives headless Chrome for Testing (own disposable
+# Needs Node.js 22 and Python with opencv-python. SVG filters need a real browser: drives headless Chrome for Testing (own disposable
 # profile, never the personal Chrome) over DevTools to capture a transparent 1024 master.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export CHROME="${CHROME:-/Users/michael/.agent-browser/browsers/chrome-149.0.7827.55/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing}"
+export CHROME="${CHROME:?Set CHROME to a Google Chrome for Testing binary}"
 SET="$ROOT/Assets/AppIcon.iconset"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 export SVG="$ROOT/Assets/AppIcon.svg" PROFILE="$TMP/profile" MASTER="$TMP/master.png"

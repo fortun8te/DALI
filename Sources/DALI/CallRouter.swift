@@ -59,7 +59,7 @@ final class CallRouter {
     }
 
     func tick(_ store: DALIStore) async {
-        guard switching == nil, store.mode == .mirror || route.current != .room else { return }
+        guard switching == nil else { return }
         let on = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
         let was = presence.app, look = scan
         keepUsualOutput(store)
@@ -90,7 +90,6 @@ final class CallRouter {
             switch a {
             case .pauseRoom: store.stopStream()
             case .startRoom:
-                guard store.mode == .mirror else { continue }
                 switching = Task { [weak self, weak store] in               // after sleep the network needs a moment
                     await store?.awaitNetwork()
                     if store?.phase.isOn == false { store?.startStream(reason: "call ended") }

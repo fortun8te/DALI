@@ -28,7 +28,6 @@ final class RoomSessionControllerTests: XCTestCase {
         var playbackReads = 0
         var uriReads = 0
         var stops = 0
-        var allowsCaptureReset = true
         var prepareGate: Gate?
         var selectionGate: Gate?
         var captureGate: Gate?
@@ -57,7 +56,7 @@ final class RoomSessionControllerTests: XCTestCase {
                 prepare: { _ in
                     self.calls.append("prepare")
                     if let gate = self.prepareGate { await gate.wait() }
-                    return .init(speakers: self.plan.speakers, allowsCaptureReset: self.allowsCaptureReset)
+                    return .init(speakers: self.plan.speakers)
                 },
                 isCurrent: { self.current },
                 settle: { context in
@@ -500,23 +499,19 @@ final class RoomSessionControllerTests: XCTestCase {
         await controller.invalidateAndStop().value
     }
 
-    func testFailedResetCannotLoopAndSpotifyNeverResetsItsWriter() async {
-        for allowReset in [true, false] {
-            let fixture = Fixture()
-            fixture.allowsCaptureReset = allowReset
-            fixture.outputsForSelection = { _ in [Fixture.failed("front"), Fixture.failed("back")] }
-            let controller = fixture.makeController()
-            let error = await failure(controller, fixture: fixture)
-            XCTAssertEqual(error, .noSpeakersReady(["front", "back"]))
-            XCTAssertEqual(controller.state, .failed)
-            XCTAssertEqual(fixture.captures, allowReset ? 2 : 1)
-            XCTAssertEqual(fixture.selections, allowReset ? 5 : 4)
-            XCTAssertEqual(fixture.events.filter { if case .reset = $0 { true } else { false } }.count,
-                           allowReset ? 1 : 0)
-            XCTAssertEqual(fixture.calls.filter { $0.hasPrefix("member:") }, ["member:front:false", "member:back:false"])
-            XCTAssertFalse(fixture.captureRunning)
-            XCTAssertEqual(fixture.calls.last, "resume:false")
-        }
+    func testFailedResetCannotLoop() async {
+        let fixture = Fixture()
+        fixture.outputsForSelection = { _ in [Fixture.failed("front"), Fixture.failed("back")] }
+        let controller = fixture.makeController()
+        let error = await failure(controller, fixture: fixture)
+        XCTAssertEqual(error, .noSpeakersReady(["front", "back"]))
+        XCTAssertEqual(controller.state, .failed)
+        XCTAssertEqual(fixture.captures, 2)
+        XCTAssertEqual(fixture.selections, 5)
+        XCTAssertEqual(fixture.events.filter { if case .reset = $0 { true } else { false } }.count, 1)
+        XCTAssertEqual(fixture.calls.filter { $0.hasPrefix("member:") }, ["member:front:false", "member:back:false"])
+        XCTAssertFalse(fixture.captureRunning)
+        XCTAssertEqual(fixture.calls.last, "resume:false")
     }
 
     func testBoundedManualPlaybackFallbackToleratesAutostartRace() async throws {
@@ -617,7 +612,6 @@ final class RoomSessionControllerTests: XCTestCase {
         await controller.invalidateAndStop().value
     }
 }
-
 
 final class RoomSessionEventDescriptionTests: XCTestCase {
     func testEveryRecoveryStepNamesItselfAndItsMissingOutputs() {

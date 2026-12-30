@@ -15,7 +15,7 @@ brew install xcodegen node automake autoconf libtool pkg-config gettext gperf bi
 
 The engine build uses the source snapshots included in this repository. It builds dependencies into the checkout and vendors the engine without sudo. It does not change a running DALI or a saved room. The current engine dependency recipe follows upstream macOS guidance; a fresh-machine build still needs validation and package versions can change.
 
-`build/distribution/DALI-arm64.zip` contains the development app. The default signature is ad-hoc and the app is not notarized. Use it as a developer build; do not remove macOS security checks or describe it as ready for general download. See [release requirements](releasing.md) for Developer ID signing.
+`build/distribution/DALI-arm64.zip` contains the development app. It is signed ad-hoc unless `DALI_SIGN_IDENTITY` names a certificate, and it is not notarized. macOS forgets the audio permission of an ad-hoc app at every reinstall, so a local certificate saves you from granting it again. Use it as a developer build; do not remove macOS security checks or describe it as ready for general download. See [release requirements](releasing.md) for Developer ID signing.
 
 To compile the UI without building the engine:
 
@@ -31,4 +31,6 @@ To package just the Chrome extension:
 python3 scripts/package-extension.py build/DALI-Video-Sync.zip
 ```
 
-Do not use the historical personal `build-sign-install.sh` workflow for distribution. It is intentionally excluded from the public source release. There is no private signing identity or personal engine path required by the public scripts.
+`scripts/install-local.sh` is the maintainer's own install step and needs that Mac's certificate and tools. Nothing else in `scripts` does.
+
+The engine uses the Homebrew libraries on your Mac, and those need the macOS they were built for. An app built on a newer macOS may therefore not start on an older one. `build-release.sh` lists the files concerned and refuses a Developer ID build that contains any.

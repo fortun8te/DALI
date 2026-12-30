@@ -33,7 +33,7 @@ To check the active version, open the extension's **service worker** console
 from `chrome://extensions`. This release prints:
 
 ```
-[DALI Video Sync] v1.2.11  build 2026-12-03.b
+[DALI Video Sync] v1.2.12  build 2026-12-30.a
 ```
 
 ## Video support
@@ -58,87 +58,6 @@ The delay comes from DALI's stable configured buffer, engine scheduling
 allowance. Receiver-specific latency and network conditions can still
 need in-room calibration. A clean browser test cannot prove speaker lip-sync.
 
-## What changed in 1.2.11
-
-- Whop (`mux-player` / `mux-video`) now automatically locks to the highest available
-  video resolution instead of sitting on Auto (270p–480p), via a MAIN-world helper
-  (`whop-quality.js`) that disables `capLevelToPlayerSize` and selects the top
-  rendition on load and lesson changes.
-- Fixed an overlay positioning bug in `syncGeometry()` where a canvas that started
-  `display: none` fell back to `position: fixed` and stayed trapped in `fixed`
-  positioning once armed (because `position: fixed` elements always report
-  `offsetParent === null`), breaking relative anchoring inside `<mux-video>` shadow
-  DOM.
-- `mutationTouchesVideo()` now detects custom elements and shadow-DOM hosts
-  (`<mux-player>`, `<mux-video>`) immediately on mount/navigation instead of waiting
-  for the 4-second discovery sweep.
-
-## What changed in 1.2.10
-
-- Instagram Reels now get the delayed picture. Until now Instagram was left
-  alone, so a Reel's picture ran a full delay ahead of the speakers.
-- Reels loop in script, not with the loop attribute: the clip ends, then
-  Instagram calls play() a few milliseconds later. That used to drop the
-  buffer and freeze the restarted clip's first frame for the whole delay,
-  while the room was still playing the end of the clip. The end of a clip is
-  now held for 250 ms; a restart from the top carries the delayed picture
-  straight through, and a clip that really ended is handed back as before.
-- Live check on instagram.com/reels (logged out, muted test browser): steady
-  presentation one delay behind, loops without a cut or a freeze, and each
-  swipe hands the old Reel back and starts the next one in sync.
-
-## What changed in 1.2.9
-
-- The delayed picture keeps the player's resolution up to 1920 wide (it was
-  capped at 1280, so 1080p looked like 720p on a Retina screen).
-- At 1.25x to 2x the decoded frame rate rises; the ring is now sized for it,
-  so 2x keeps every frame instead of every other one. When memory is short,
-  resolution gives way (not below 1280) before frame rate does.
-
-## What changed in 1.2.7
-
-- The extension icon is now the DALI app icon, taken from the macOS app's
-  icon set, replacing the earlier generated tile.
-
-## What changed in 1.2.5
-
-- Native looping videos preserve their delayed frame history at each wrap,
-  avoiding the repeated jump and freeze caused by treating a loop as a seek.
-  Manual rewinds and jumps still release old frames.
-- Tall, high-resolution videos retain the full requested picture delay within
-  the memory budget by reducing capture resolution when necessary.
-- Captures that complete late cannot move the displayed picture backward.
-- Site-created clones of a playing video restore their inherited original
-  visibility when sync stops, preventing an invisible replacement player.
-- Pause/resume shares the pending app-status request, preventing an older
-  reply from overwriting newer room status.
-- The native browser smoke check uses a disposable, silent Chrome for Testing
-  profile and real frame callbacks. It does not touch personal Chrome or audio.
-
-Run the deterministic release checks from the repository root:
-
-```sh
-node --test chrome-extension/tools/harness/regressions.mjs
-```
-
-Run the native browser check with a separate testing executable:
-
-```sh
-python3 chrome-extension/tools/harness/native-check.py \
-  --chrome '/path/to/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' \
-  --output /tmp/dali-native-results.json
-```
-
-The same runner supports two additional release checks:
-
-- `--loop-probe` runs a short native looping video and asserts that frame
-  history, pipeline generation and delay survive every wrap.
-- `--real-extension` loads the actual Manifest V3 extension in a disposable
-  Chrome profile. It uses real content-script messaging and real worker
-  requests against an isolated fake app, then verifies extension reload,
-  app reconnect and video replacement. Only the copied beacon endpoint is
-  changed. The running DALI app and personal Chrome are never contacted.
-
 ## Earlier reliability changes
 
 - Feed selection uses the visible part of each player. Offscreen and CSS-hidden
@@ -156,8 +75,9 @@ The same runner supports two additional release checks:
 - The beacon client accepts the original protocol and version 1 additions,
   leaves video alone for incompatible versions, and bounds the entire response
   read. Failed app commands are reported as failures.
-- Pause-tail requests require an audible, visible video owned by sync. Muted
-  previews, unsynced videos, vanished tabs, and navigation cannot begin a cut.
+- Pause-tail requests require a video that was actually heard. Whether sync held
+  its picture does not matter. Muted previews, vanished tabs, and navigation
+  cannot begin a cut.
   Other playing browser frames also prevent a cut.
 
 A pause-tail request affects DALI's captured room audio. The extension cannot
@@ -185,11 +105,11 @@ boundary, not a secret credential against other software on the Mac.
 ```
 GET http://127.0.0.1:3697/
 {"app":"DALI","protocolVersion":1,"streaming":true,"delayMs":900,
- "extensionVersion":"1.1.0"}
+ "bundledExtensionVersion":"1.2.12"}
 ```
 
 Replies without `protocolVersion` remain compatible with version 1. The app
-must advertise `extensionVersion` only after its managed extension export is
+must advertise `bundledExtensionVersion` only after its managed extension export is
 ready. `GET /cut`, `GET /resume`, and `GET /now?d=<encoded-json>` remain the
 control endpoints. Status requests share a 750 ms cache; pages with media poll
 about once per second. The request timeout covers response-body reading too.
@@ -214,24 +134,4 @@ full-suite driver includes exploratory scenarios and optional live-beacon
 reads. Use the deterministic suite as the release gate, then perform browser
 and in-room checks before claiming platform and speaker compatibility.
 
-## Version 1.2.1
-
-- Browser status requests tolerate brief scheduling delays and retain the last confirmed app status for up to ten seconds after connection failures. Explicit stop replies still take effect immediately.
-- Capture supports up to 60 fps within the memory budget and uses frame timestamps to avoid dropping frames because callbacks arrive unevenly.
-- The activity list excludes paused, muted, ended, and unready media while retaining buffering intent for audio-control decisions.
-- Instagram feed videos and Reels play without picture delay. Playback reports remain active so an unrelated paused tab cannot silence their audio.
-- Build identity: `2026-09-27.a`. Includes the current extension check-in and recovery fixes.
-
-Verification: 60 automated regression checks. Live YouTube verification is recorded separately from physical speaker lip-sync, which cannot be established from browser telemetry alone.
-
-## Version 1.2.2
-
-Preserves browser presentation timestamps when a decoded-frame callback arrives early. In the deterministic 60 fps callback-jitter regression, capture improved from 61/120 to 120/120 frames, with presentation error at most 8.4 ms against the requested delay. All 61 regression checks pass. These simulated timings do not measure physical speaker lip-sync. Build: `2026-09-27.b`.
-
-## Version 1.2.3
-
-Efficiency and reliability pass. The content script does one DOM walk per tick instead of four or five, prunes detached shadow roots, runs its frame tick only while a picture pipeline exists and throttles scroll geometry reads. The service worker backs its offline beacon retries off to 4 s and stops its sweep timer when idle. All 61 regression checks pass. Build: `2026-09-29.a`.
-
-## Version 1.2.4
-
-YouTube and live-stream hardening. A shorter delay (for example 600 to 540 ms) now glides in instead of jumping the picture forward. A playing video whose playhead freezes for 4 s (offline or ended live stream) is released to the real picture, and a fresh delay is taken when frames resume. Source swaps, ads and seeks always restart with a full delay, even when the first frame takes longer than 1.2 s. YouTube route changes no longer cut a video that keeps playing (miniplayer). A video already in picture-in-picture or fullscreen is never hidden behind the canvas. Frame timestamps are wall-clock, so the 1.05x live catch-up needs no correction. Verified only by the simulated harness, not on real YouTube. Build: `2026-09-30.a`.
+Earlier versions are described in [CHANGELOG.md](CHANGELOG.md).

@@ -464,14 +464,14 @@ struct ExtraRow: View {
     var body: some View {
         let usable = speaker.enabled && speaker.available, blocked = store.toggleBlockReason(for: speaker)
         let refused = store.refusedRooms.contains(speaker.name)
-        let status = refused ? "Locked by the owner of this Home" : !speaker.available ? "Unavailable" : !speaker.enabled ? nil
+        let status = refused ? "Refused the connection" : !speaker.available ? "Unavailable" : !speaker.enabled ? nil
             : speaker.health == .connecting ? "Connecting" : speaker.health == .trouble ? "Needs attention" : nil
         HStack(spacing: Space.m) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(speaker.shortName).font(.body13Medium).lineLimit(1)
                     .foregroundStyle(Color.paper.opacity(usable ? 1 : speaker.available ? 0.78 : 0.42)).help(speaker.name)
                 if let status { Text(status).font(.caption).foregroundStyle(refused || (speaker.health == .trouble && speaker.enabled) ? Color.amber : .paper62).lineLimit(1)
-                    .help(refused ? "The owner can open it: Home app, Home Settings, Speakers & TV, Anyone on the Same Network." : "") }
+                    .help(refused ? "It may only allow people in its Home. The owner can change that: Home app, Home Settings, Speakers & TV, Anyone on the Same Network." : "") }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if usable {

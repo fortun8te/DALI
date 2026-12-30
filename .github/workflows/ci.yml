@@ -1,6 +1,7 @@
 name: Build and compatibility checks
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -9,8 +10,8 @@ jobs:
   browser:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - name: Extension regression tests
@@ -20,13 +21,13 @@ jobs:
       - name: Bundled engine source and patch hashes
         run: python3 scripts/engine-source-provenance.py
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - name: Install project generator
         run: brew install xcodegen
-      - name: Complete V2 validation gate
+      - name: Every offline check
         run: bash scripts/check.sh

@@ -177,10 +177,6 @@ final class CaptureController: @unchecked Sendable {
     var digitalSilenceSeconds: Double { lock.withLock { silentSec } }
     var isClockAnchored: Bool { lock.withLock { tap?.clockAnchored ?? false } }
     var totalWritten: Int { lock.withLock { fifo?.writtenBytes ?? 0 } }
-    var level: Double { lock.withLock { max(visual.level, visual.peakSinceRead.level) } }
-    var bands: (bass: Double, treble: Double) {
-        lock.withLock { (max(visual.bass, visual.peakSinceRead.bass), max(visual.treble, visual.peakSinceRead.treble)) }
-    }
     var stats: (written: Int, dropped: Int, peakPending: Int, pending: Int?) {
         lock.withLock {
             guard let f = fifo else { return (0, 0, 0, nil) }

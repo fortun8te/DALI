@@ -1,0 +1,21 @@
+DALI
+Copyright (c) 2026 DALI contributors
+
+The app, the Chrome extension and the scripts are under the MIT License in LICENSE.
+That license does not cover the third-party parts below.
+
+In this repository:
+
+  third_party/owntone            OwnTone, GPL-2.0-or-later, with changes by DALI
+                                 (engine/patches/dali-owntone.patch)
+                                 https://github.com/owntone/owntone-server
+  third_party/libinotify-kqueue  libinotify-kqueue, MIT
+                                 https://github.com/libinotify-kqueue/libinotify-kqueue
+
+The engine runs as a separate program next to the app. Built apps also carry the Homebrew
+libraries it links to, each under its own license: FFmpeg (built with its GPL parts), x264, x265,
+SVT-AV1, dav1d, libvpx, VMAF, LAME, Opus, OpenSSL, libgcrypt, libgpg-error, libsodium, libevent,
+libwebsockets, libplist, json-c, protobuf-c, libconfuse, libunistring, gettext, XZ and SQLite.
+
+This list is not a finished license inventory. docs/releasing.md says what has to be in place
+before a built app is handed to the public.

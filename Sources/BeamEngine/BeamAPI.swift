@@ -59,16 +59,13 @@ public struct PlayerState: Codable, Equatable, Sendable {
     }
 }
 
-public struct LibraryAlbum: Codable, Identifiable, Equatable, Sendable {
-    public let id: String, name: String, artist: String?, uri: String
-}
-
-public struct QueueItem: Codable, Identifiable, Equatable, Sendable {
-    public let id: Int, title: String?, artist: String?, album: String?, length_ms: Int?, uri: String?
-}
-
 public struct BeamAPIError: LocalizedError, CustomStringConvertible {
     public let what: String
+    /// HTTP status when the engine answered; nil for every other failure.
+    public let status: Int?
+    /// The engine reached the speaker and the speaker said no.
+    public var isSpeakerRefusal: Bool { status == 400 }
+    public init(what: String, status: Int? = nil) { self.what = what; self.status = status }
     public var description: String { "BeamAPI: \(what)" }
     public var errorDescription: String? { what }
 }
@@ -115,8 +112,6 @@ public struct BeamAPI: Sendable {
         self.lane = lane
     }
 
-    public func holdOff(for seconds: TimeInterval) { lane.holdOff(seconds) }
-
     private func request(_ method: String, _ path: String, body: Data? = nil,
                          deadline: TimeInterval? = nil, coalesceKey: String? = nil,
                          epoch: UInt64? = nil) async throws -> Data {
@@ -134,10 +129,8 @@ public struct BeamAPI: Sendable {
         req.httpBody = body
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let limit = deadline ?? (method == "GET" ? Self.readDeadline : Self.writeDeadline)
-        let kind: String? = method == "GET" ? nil : (coalesceKey?.split(separator: ":").first.map(String.init)
-            ?? (path.hasPrefix("/api/outputs") ? "select" : "player"))
         return try await lane.send(req, deadline: limit, epoch: epoch ?? sessionEpoch,
-                                   coalesceKey: coalesceKey, writeKind: kind)
+                                   coalesceKey: coalesceKey, isWrite: method != "GET")
     }
 
     private func putJSON(_ path: String, _ object: [String: Any], coalesceKey: String? = nil) async throws {
@@ -161,9 +154,6 @@ public struct BeamAPI: Sendable {
     public func setSelected(outputID: String, selected: Bool) async throws {
         try await putJSON("/api/outputs/\(outputID)", ["selected": selected], coalesceKey: "select:\(outputID)")
     }
-
-    public func recentWrites(window: TimeInterval = 60) -> [String: Int] { lane.recentWrites(window: window) }
-    public var totalWrites: Int { lane.totalWrites }
 
     public func setVolume(outputID: String, volume: Int) async throws {
         try await putJSON("/api/outputs/\(outputID)", ["volume": max(0, min(100, volume))], coalesceKey: "volume:\(outputID)")
@@ -194,10 +184,6 @@ public struct BeamAPI: Sendable {
         try await putJSON("/api/outputs/\(outputID)", ["test_circle": on])
     }
 
-    public func setMasterVolume(_ volume: Int) async throws {
-        _ = try await request("PUT", "/api/player/volume?volume=\(max(0, min(100, volume)))", coalesceKey: "volume:master")
-    }
-
     public func pipeTrackURI(named name: String) async throws -> String? {
         struct Track: Codable { let title: String; let uri: String }
         struct Items: Codable { let items: [Track] }
@@ -212,36 +198,11 @@ public struct BeamAPI: Sendable {
         _ = try await request("PUT", "/api/player/play", epoch: epoch)
     }
 
-    public func pause(deadline: TimeInterval? = nil) async throws { _ = try await request("PUT", "/api/player/pause", deadline: deadline) }
     public func stop() async throws { _ = try await request("PUT", "/api/player/stop") }
     public func rescan() async throws { _ = try await request("PUT", "/api/update") }
-    public func play() async throws { _ = try await request("PUT", "/api/player/play") }
-    public func next() async throws { _ = try await request("PUT", "/api/player/next") }
-    public func previous() async throws { _ = try await request("PUT", "/api/player/previous") }
 
     public func playerState(deadline: TimeInterval? = nil) async throws -> PlayerState {
         try JSONDecoder().decode(PlayerState.self, from: try await request("GET", "/api/player", deadline: deadline))
-    }
-
-    public func albums() async throws -> [LibraryAlbum] {
-        struct Wrapper: Codable { let items: [LibraryAlbum] }
-        return try JSONDecoder().decode(Wrapper.self, from: try await request("GET", "/api/library/albums")).items
-    }
-
-    public func queue() async throws -> [QueueItem] {
-        struct Wrapper: Codable { let items: [QueueItem] }
-        return try JSONDecoder().decode(Wrapper.self, from: try await request("GET", "/api/queue")).items
-    }
-
-    public func playUris(_ uris: String, shuffle: Bool = false) async throws {
-        let path = "/api/queue/items/add?uris=\(uris)&clear=true&playback=start" + (shuffle ? "&shuffle=true" : "")
-        _ = try await request("POST", path)
-    }
-
-    public func playExpression(_ expr: String, shuffle: Bool = false) async throws {
-        let e = expr.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? expr
-        let path = "/api/queue/items/add?expression=\(e)&clear=true&playback=start" + (shuffle ? "&shuffle=true" : "")
-        _ = try await request("POST", path)
     }
 
     public func releaseOutputsForQuit(timeout: TimeInterval = 1.5) {
@@ -295,7 +256,8 @@ actor URLSessionBeamTransport: BeamHTTPTransport {
     func send(_ request: URLRequest, epoch: UInt64) async throws -> Data {
         let (data, response) = try await session(for: epoch).data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw BeamAPIError(what: "\(request.httpMethod ?? "GET") \(request.url?.path ?? "?") -> \((response as? HTTPURLResponse)?.statusCode ?? -1)")
+            let status = (response as? HTTPURLResponse)?.statusCode
+            throw BeamAPIError(what: "\(request.httpMethod ?? "GET") \(request.url?.path ?? "?") -> \(status ?? -1)", status: status)
         }
         return data
     }
@@ -340,14 +302,12 @@ final class RequestLane: @unchecked Sendable {
         let queued: Int, inFlight: Bool, highWaterMark: Int, epoch: UInt64, accepting: Bool
     }
     private struct Op: Sendable {
-        let request: URLRequest, slot: ReplySlot, epoch: UInt64, coalesceKey: String?, writeKind: String?
+        let request: URLRequest, slot: ReplySlot, epoch: UInt64, coalesceKey: String?, isWrite: Bool
     }
     private struct State {
         var queue: [Op] = [], active: Op?
         var epoch: UInt64 = 0, accepting = true
-        var notBefore = ContinuousClock.now, wakePending = false
         var highWaterMark = 0, controlStreak = 0
-        var writes: [(at: Date, kind: String)] = [], totalWrites = 0
         var drainWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
@@ -376,11 +336,11 @@ final class RequestLane: @unchecked Sendable {
     }
 
     func send(_ request: URLRequest, deadline: TimeInterval, epoch: UInt64,
-              coalesceKey: String? = nil, writeKind: String? = nil) async throws -> Data {
+              coalesceKey: String? = nil, isWrite: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         guard deadline.isFinite, deadline > 0 else { throw BeamRequestError.deadlineExceeded }
         let slot = ReplySlot()
-        let op = Op(request: request, slot: slot, epoch: epoch, coalesceKey: coalesceKey, writeKind: writeKind)
+        let op = Op(request: request, slot: slot, epoch: epoch, coalesceKey: coalesceKey, isWrite: isWrite)
         let timer = Task {
             do { try await Task.sleep(for: .seconds(min(deadline, 86_400))) } catch { return }
             self.abandon(slot, error: BeamRequestError.deadlineExceeded)
@@ -445,24 +405,7 @@ final class RequestLane: @unchecked Sendable {
         }
     }
 
-    func recentWrites(window: TimeInterval) -> [String: Int] {
-        let cutoff = Date().addingTimeInterval(-window)
-        return state.withLock { s in
-            s.writes.removeAll { $0.at < Date().addingTimeInterval(-600) }
-            var counts: [String: Int] = [:]
-            for write in s.writes where write.at >= cutoff { counts[write.kind, default: 0] += 1 }
-            return counts
-        }
-    }
-    var totalWrites: Int { state.withLock { $0.totalWrites } }
-
-    func holdOff(_ seconds: TimeInterval) {
-        guard seconds.isFinite, seconds > 0 else { return }
-        state.withLock { $0.notBefore = max($0.notBefore, .now.advanced(by: .seconds(min(seconds, 60)))) }
-        pump()
-    }
-
-    private enum Next { case none, run(Op), wait(Duration), drained([CheckedContinuation<Void, Never>]) }
+    private enum Next { case none, run(Op), drained([CheckedContinuation<Void, Never>]) }
     private func pump() {
         let next: Next = state.withLock { s in
             guard s.active == nil else { return .none }
@@ -471,14 +414,8 @@ final class RequestLane: @unchecked Sendable {
                 let waiters = s.drainWaiters; s.drainWaiters.removeAll()
                 return .drained(waiters)
             }
-            let now = ContinuousClock.now
-            if s.notBefore > now {
-                guard !s.wakePending else { return .none }
-                s.wakePending = true
-                return .wait(now.duration(to: s.notBefore))
-            }
-            let read = s.queue.firstIndex { $0.writeKind == nil }
-            let control = s.queue.firstIndex { $0.writeKind != nil }
+            let read = s.queue.firstIndex { !$0.isWrite }
+            let control = s.queue.firstIndex { $0.isWrite }
             let index: Int
             if let read, s.controlStreak >= 3 || control == nil { index = read; s.controlStreak = 0 }
             else if let control { index = control; s.controlStreak += 1 }
@@ -489,12 +426,6 @@ final class RequestLane: @unchecked Sendable {
         switch next {
         case .none: break
         case .drained(let waiters): for waiter in waiters { waiter.resume() }
-        case .wait(let hold):
-            Task {
-                try? await Task.sleep(for: hold)
-                self.state.withLock { $0.wakePending = false }
-                self.pump()
-            }
         case .run(let op):
             Task {
                 await self.perform(op)
@@ -505,15 +436,7 @@ final class RequestLane: @unchecked Sendable {
     }
 
     private func perform(_ op: Op) async {
-        let allowed = state.withLock { s in
-            guard s.accepting, op.epoch == s.epoch, !op.slot.isResolved else { return false }
-            if let kind = op.writeKind {
-                s.writes.removeAll { $0.at < Date().addingTimeInterval(-600) }
-                if s.writes.count >= 4096 { s.writes.removeFirst() }
-                s.writes.append((Date(), kind)); s.totalWrites += 1
-            }
-            return true
-        }
+        let allowed = state.withLock { s in s.accepting && op.epoch == s.epoch && !op.slot.isResolved }
         guard allowed else { return }
         do { op.slot.resolve(.success(try await transport.send(op.request, epoch: op.epoch))) }
         catch { op.slot.resolve(.failure(error)) }

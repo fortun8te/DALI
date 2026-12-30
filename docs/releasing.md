@@ -4,7 +4,7 @@ The release script builds a separate product. It never stops a running DALI, ins
 
 Before publishing a Mac binary:
 
-1. Pass `scripts/check.sh` and compile the app. Run the onboarding preview for each step and both fresh-install and existing-install paths.
+1. Pass `scripts/check.sh` and the GitHub checks in `.github/workflows/ci.yml`, then compile the app. Run the onboarding preview for each step and both fresh-install and existing-install paths.
 2. Validate real audio delivery on at least two distinct AirPlay receivers. Test pause, seek, source change, speaker removal/rejoin, sleep/wake, network loss, and an app/extension update. Test YouTube, TikTok, and Instagram on live pages. Automated fixtures do not replace this check.
 3. Build the engine and every library for the advertised architecture. Current bundled development engine is arm64 only. Do not advertise a universal or Intel build without verifying all nested libraries.
 4. Package the corresponding modified engine source, dependency licenses and source obligations for every shipped library. Do not publish an engine binary with only an upstream URL if it contains local changes.
@@ -29,7 +29,3 @@ Without these credentials the script creates a development build and labels it a
 - [Chrome: extension permission warnings](https://developer.chrome.com/docs/extensions/develop/concepts/permission-warnings)
 - [Chrome Web Store: privacy requirements](https://developer.chrome.com/docs/webstore/program-policies/privacy)
 - [GitHub: repository topics](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/classifying-your-repository-with-topics)
-
-## GitHub automation activation
-
-The current publishing login cannot write workflow files. A ready-to-use workflow is included at `docs/ci/ci.yml`. To activate hosted checks, a repository maintainer with workflow permission must copy it to `.github/workflows/ci.yml`. Until then, checks run locally and are mandatory in `scripts/build-release.sh`; hosted CI is not active.

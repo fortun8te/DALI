@@ -12,8 +12,8 @@
 //
 // There is nothing to configure. The app publishes its own measured delay on a
 // loopback beacon (port 3697); the service worker polls it and this script
-// applies the number. When DALI is not streaming, this script does exactly
-// nothing to the page.
+// applies the number. When DALI is not streaming, this script leaves the page
+// as it is.
 //
 // WHY A FRAME BUFFER AND NOT currentTime. The room hears the Mac's audio, and
 // the Mac's audio comes out of THIS <video> element. Anything done to the
@@ -54,8 +54,8 @@
   // Bump BUILD on every edit. The service worker prints version + build on
   // startup (chrome://extensions -> "service worker"); that line is the only
   // way to confirm which code Chrome actually has loaded.
-  const VERSION = '1.2.11';
-  const BUILD = '2026-12-03.b';
+  const VERSION = '1.2.12';
+  const BUILD = '2026-12-30.a';
 
   if (typeof chrome === 'undefined' || !chrome.runtime) return;
 
@@ -197,8 +197,6 @@
     discoverTimer: 0,
     shadowWatch: [],             // [root, MutationObserver] for open shadow roots we listen on
     watchedRoots: new WeakSet(),
-    lastBest: null,
-    lastBestArea: 0,
     videoIssues: new WeakMap(),  // video -> 'protected' | 'capture-failed'
     videoFresh: new WeakMap(),   // video -> performance.now() of last audio discontinuity
     rebuilds: new WeakMap()      // video -> self-heal attempts
@@ -495,10 +493,38 @@
   // -------------------------------------------------------------------------
   // The delay pipeline
 
+  // For a player inside a shadow root, `document` names the shadow HOST as the
+  // fullscreen or picture-in-picture element. Only the root names the video.
+  function rootOf(v) { return v.getRootNode ? v.getRootNode() : document; }
+  function fullscreenFor(v) {
+    return rootOf(v).fullscreenElement || document.fullscreenElement || document.webkitFullscreenElement;
+  }
+  function pipFor(v) {
+    return rootOf(v).pictureInPictureElement || document.pictureInPictureElement;
+  }
+
+  // The element an absolutely positioned overlay is placed against. offsetParent
+  // also stops at table cells, which position nothing.
+  function containingBlock(el) {
+    let op = el.offsetParent;
+    while (op && /^(TD|TH|TABLE)$/.test(op.tagName)) {
+      const cs = getComputedStyle(op);
+      if (cs.position !== 'static' || (cs.transform && cs.transform !== 'none')) break;
+      op = op.offsetParent;
+    }
+    return op;
+  }
+
+  // How much a transform scales el. Layout widths are whole pixels, so a
+  // difference under one pixel is rounding.
+  function scaleOf(shown, layout) {
+    return !layout || Math.abs(shown - layout) < 1 ? 1 : shown / layout;
+  }
+
   class Pipeline {
     constructor(video) {
       this.video = video;
-      this.parent = video.parentElement;
+      this.parent = video.parentNode;   // may be a shadow root
       this.canvas = null;
       this.ctx = null;
       this.buffer = [];       // [{ t, bmp, bytes }] sorted by capture time
@@ -765,8 +791,7 @@
       if (v.paused || v.ended || v.seeking) return;
       // A video in picture-in-picture or fullscreen by itself sits above
       // anything we draw: never hide it behind a canvas nobody can see.
-      if (document.pictureInPictureElement === v ||
-          (document.fullscreenElement || document.webkitFullscreenElement) === v) return;
+      if (pipFor(v) === v || fullscreenFor(v) === v) return;
       // Picture is about to come back, so the room must too. Reported before the
       // handover rather than after, because the audio has a pipeline's worth of
       // head start on the first frame we are about to show. `true` forces the
@@ -946,16 +971,24 @@
       // position:fixed element always reports offsetParent === null, which
       // would otherwise trap the overlay in fixed positioning forever.
       if (this.armed && cs.position === 'fixed') cs.position = 'absolute';
-      const op = this.canvas.offsetParent;
-      let positioned = false;
+      const op = containingBlock(this.canvas);
+      let positioned = false, sx = 1, sy = 1;
       if (op) {
-        try { positioned = getComputedStyle(op).position !== 'static'; } catch (e) { /* ignore */ }
+        // Past body and html, only a transform (or similar) makes a static
+        // element an offsetParent, and that positions the overlay too.
+        try {
+          positioned = (op !== document.body && op !== document.documentElement) ||
+            getComputedStyle(op).position !== 'static';
+        } catch (e) { /* ignore */ }
       }
       if (op && positioned) {
         const opr = op.getBoundingClientRect();
         cs.position = 'absolute';
-        cs.left = (vr.left - opr.left - op.clientLeft + op.scrollLeft) + 'px';
-        cs.top = (vr.top - opr.top - op.clientTop + op.scrollTop) + 'px';
+        // Rects are measured after transforms, styles apply before them.
+        sx = scaleOf(opr.width, op.offsetWidth);
+        sy = scaleOf(opr.height, op.offsetHeight);
+        cs.left = ((vr.left - opr.left) / sx - op.clientLeft + op.scrollLeft) + 'px';
+        cs.top = ((vr.top - opr.top) / sy - op.clientTop + op.scrollTop) + 'px';
       } else if (op) {
         // offsetParent is body/html but static: the containing block is the
         // initial containing block at the document origin.
@@ -969,8 +1002,8 @@
         cs.left = vr.left + 'px';
         cs.top = vr.top + 'px';
       }
-      cs.width = vr.width + 'px';
-      cs.height = vr.height + 'px';
+      cs.width = (vr.width / sx) + 'px';
+      cs.height = (vr.height / sy) + 'px';
 
       try {
         const of = getComputedStyle(v).objectFit;
@@ -1438,7 +1471,7 @@
       if (this.detached) return 'detached';
       const v = this.video;
       if (!v.isConnected) return 'gone';
-      if (v.parentElement !== this.parent) return 'reparented';
+      if (v.parentNode !== this.parent) return 'reparented';
       if (this.canvas && !this.canvas.isConnected) {
         // Site wiped its container's children; try to reinsert.
         try { v.insertAdjacentElement('afterend', this.canvas); } catch (e) { return 'gone'; }
@@ -1657,7 +1690,7 @@
     if (audible) {
       // For the app's now-playing line. The worker unions frames per tab and
       // forwards the list to the beacon; none of this touches the delay.
-      msg.title = String(document.title || '').slice(0, 80);
+      msg.title = String(document.title || '').slice(0, 80).toWellFormed();
       msg.host = location.hostname;
       msg.live = liveNow();
       msg.held = !!(S.pipeline && S.pipeline.armed && !S.pipeline.detached);
@@ -1799,8 +1832,6 @@
     if (!extensionAlive()) { teardownAll('context invalidated'); return; }
 
     const best = findBestVideo();
-    S.lastBest = best.video;
-    S.lastBestArea = best.area;
 
     // A video ANYWHERE on the page is the reason to talk to the beacon — not
     // just a currently-eligible one. A player that is still zero-sized, or
@@ -1840,13 +1871,12 @@
       S.reason = issue || 'protected';
       return;
     }
-    if (document.pictureInPictureElement === target) {
+    if (pipFor(target) === target) {
       detachPipeline();
       S.reason = 'pip';
       return;
     }
-    const fs = document.fullscreenElement || document.webkitFullscreenElement;
-    if (fs === target) {
+    if (fullscreenFor(target) === target) {
       // When the <video> element ITSELF is fullscreen, nothing else can be
       // composited over it — step aside (the video plays undelayed). YouTube
       // fullscreens the player container, so this doesn't apply there.
@@ -1889,8 +1919,6 @@
         return;
       }
       const best = findBestVideo();
-      S.lastBest = best.video;
-      S.lastBestArea = best.area;
       if (best.video !== p.video) scheduleEvaluate();
     } else {
       evaluate();
@@ -1954,7 +1982,9 @@
       // it (most commonly: the <video> element itself went fullscreen) there is
       // no way to present, so hand the picture back in the same tick instead of
       // hiding the video behind an invisible canvas.
-      if (fs && p.canvas && !fs.contains(p.canvas)) p.cutOut('fullscreen');
+      let n = p.canvas;
+      while (n && n !== fs) n = n.parentNode || n.host;   // contains() stops at shadow roots
+      if (fs && p.canvas && (!n || fullscreenFor(p.video) === p.video)) p.cutOut('fullscreen');
       else p.syncGeometry(true);
     }
     scheduleEvaluate();
@@ -1976,7 +2006,9 @@
       lastScrollCheckAt = now;
       if (scoreVideo(p.video) === 0) detachPipeline();
     }
-    scheduleEvaluate();
+    // The ticker runs only while there is media and DALI answers. Without it a
+    // scroll changes nothing here, and evaluate() walks the whole page.
+    if (S.ticking) scheduleEvaluate();
   }
   let lastScrollCheckAt = 0;
 

@@ -102,24 +102,34 @@ private struct SettingLine<Trailing: View>: View {
 }
 
 private struct LaunchAtLogin: View {
-    @AppStorage("dali.launchAtLogin") private var launchAtLogin = false
+    // macOS owns this: it can also be switched in System Settings, so read it instead of remembering it.
+    @State private var status = SMAppService.mainApp.status
     @State private var loginMessage: String?
+
+    private var isOn: Bool { status == .enabled || status == .requiresApproval }
 
     var body: some View {
         SettingLine(title: "Launch at login", detail: loginMessage) {
-            GlassSwitch(title: "Launch at login", isOn: Binding(get: { launchAtLogin }, set: changeLoginItem))
+            GlassSwitch(title: "Launch at login", isOn: Binding(get: { isOn }, set: { changeLoginItem($0) }))
         }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        status = SMAppService.mainApp.status
+        loginMessage = status == .requiresApproval
+            ? "Allow DALI in System Settings › General › Login Items." : nil
     }
 
     private func changeLoginItem(_ enabled: Bool) {
-        guard enabled != launchAtLogin, !DALIStore.isPreview else { return }
+        guard enabled != isOn, !DALIStore.isPreview else { return }
         do {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
-            launchAtLogin = enabled
-            loginMessage = SMAppService.mainApp.status == .requiresApproval
-                ? "Allow DALI in System Settings › General › Login Items." : nil
+            refresh()
         } catch {
+            refresh()
             loginMessage = "Couldn’t change launch at login. Check Login Items in System Settings."
         }
     }

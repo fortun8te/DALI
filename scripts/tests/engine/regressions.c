@@ -49,7 +49,9 @@ struct airplay_session {
   time_t delivery_log_last_sec, feedback_last_ok_sec;
   struct evrtsp_connection *ctrl;
   char *session_url;
+  struct airplay_session *next;
 };
+static struct airplay_session *airplay_sessions;
 struct output_device { const char *name; int max_volume; int type; void *session; bool volume_control_failed; };
 static struct output_device *test_device;
 static struct output_device *outputs_device_get(uint64_t id) { return test_device; }
@@ -290,7 +292,7 @@ static struct airplay_seq_ctx *volume_context(struct airplay_session *session, s
 static void test_volume_timeout(void) {
   struct airplay_session session = {.state=AIRPLAY_STATE_STREAMING,.devname="test",.reqs_in_flight=1};
   struct airplay_seq_request requests[2] = {{.name="volume",.uri="/volume",.proceed_on_rtsp_not_ok=AIRPLAY_VOLUME_PROCEED_NON_OK},{0}};
-  event_prepare(&session);
+  event_prepare(&session); airplay_sessions=&session;
   struct output_device device={.name="test",.max_volume=11,.session=&session}; test_device=&device;
   status_callbacks=failures=deferred_failures=0;
   sequence_continue_cb(NULL,volume_context(&session,requests));
@@ -330,7 +332,18 @@ static void test_volume_timeout(void) {
   device.session=&session;
   // Delivery failure takes precedence over a queued control-only completion.
   deferred_session_failure(&session); event_drain(); assert(failures==1 && session.state==AIRPLAY_STATE_FAILED);
-  test_device=NULL;
+  test_device=NULL; airplay_sessions=NULL;
+}
+// Shutdown can free a session while its reply is still on the way. The address
+// sanitizer fails this test if the callback reads or writes the freed session.
+static void test_late_reply(void) {
+  struct airplay_session *gone=calloc(1,sizeof *gone);
+  struct airplay_seq_request requests[2] = {{.name="feedback",.uri="/feedback"},{0}};
+  struct airplay_seq_ctx *late=volume_context(gone,requests), *lost=volume_context(gone,requests);
+  struct evrtsp_request reply={.response_code=200};
+  free(gone); airplay_sessions=NULL; status_callbacks=failures=0;
+  sequence_continue_cb(&reply,late); sequence_continue_cb(NULL,lost);
+  assert(status_callbacks==0 && failures==0);
 }
 static void test_socket(void) {
   struct airplay_session session={.devname="test"};
@@ -407,7 +420,7 @@ static void test_timing(void) {
 int main(int argc, char **argv) {
   const char *only=argc>1?argv[1]:"all";
 #define RUN(name,fn) if(!strcmp(only,"all") || !strcmp(only,name)) fn()
-  RUN("socket",test_socket); RUN("volume",test_volume); RUN("backpressure",test_backpressure); RUN("timeout",test_volume_timeout);
+  RUN("socket",test_socket); RUN("volume",test_volume); RUN("backpressure",test_backpressure); RUN("timeout",test_volume_timeout); RUN("late-reply",test_late_reply);
   RUN("progress",test_progress); RUN("pts",test_pts); RUN("timing",test_timing);
   RUN("resend",test_resend);
   printf("%s checks passed\n",only); return 0;

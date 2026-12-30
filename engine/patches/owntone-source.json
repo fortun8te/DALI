@@ -2,7 +2,7 @@
   "schema": 1,
   "upstream_repository": "https://github.com/owntone/owntone-server",
   "upstream_commit": "84e3755198c44c36ddf91e9919634807d68f69f9",
-  "patch_sha256": "80c97eb1c193cecc84d719e8c0615551d0c6be35db32d8072ccbd4740fd439d8",
+  "patch_sha256": "a9e409b7cdd8cd189c92b5c358ae61510ad8bcf9f4d823f34491957b2452fed8",
   "files": {
     ".clang-format": {
       "sha256": "3163969118efe7fdb50355d2797ecc0a37b211c9bb5f0c51186e579ce2a0af64",
@@ -629,7 +629,7 @@
       "executable": false
     },
     "src/httpd_jsonapi.c": {
-      "sha256": "b7b0cfef94a30489ffa8216f95ea2c3d99d1cdb515abb6a93240a4bc3a754fa7",
+      "sha256": "797e8312044145d1657fab8d96515dc5c9f70846a933acd14d2eaf3549d72391",
       "executable": false
     },
     "src/httpd_libevhttp.c": {
@@ -1245,7 +1245,7 @@
       "executable": false
     },
     "src/outputs/airplay.c": {
-      "sha256": "bca9cd3940a52721d08323bb98a16bf579c9f1b52e040b70ed41f8b10fd87fd2",
+      "sha256": "915052e5714dba4a6a8e1a3043f7a2b6d57be1b34eb2efd1f49c721359d70cd4",
       "executable": false
     },
     "src/outputs/airplay_events.c": {
@@ -1317,11 +1317,11 @@
       "executable": false
     },
     "src/outputs.c": {
-      "sha256": "7ae16b1db326b49bdc0e88f67efc029775f83238b2930ee9c1c410519a73f3a4",
+      "sha256": "4703efedc8f0242a683412be9e3cc13f93d784f2655d7832f68ce5b7298cf68c",
       "executable": false
     },
     "src/outputs.h": {
-      "sha256": "470efc8d0450969959dab6abba8f11139912d203244ba7b5080b3215725a5788",
+      "sha256": "bc364d7b24972f8d6ebdf674763963ee7cc1f4e676072beecc3a69bcdb712d16",
       "executable": false
     },
     "src/pair_ap/pair-internal.h": {
@@ -1389,19 +1389,19 @@
       "executable": false
     },
     "src/player.c": {
-      "sha256": "dbe4aa401e7f0ccd9ce30336e674d52795e7699e07aff35495906000d07f7ab1",
+      "sha256": "46b0af2986383deae4e0b7b5646a652937345df11bd655db158abe1b6b70a343",
       "executable": false
     },
     "src/player.h": {
-      "sha256": "7a712ac332d1a5b135df451de5f1e080c7dbf33391cb326d23c2fa52c13ac157",
+      "sha256": "3d1dbfe295831ff6f5301cee41dd93ef5ed204492e2a2bec712bcce0ba707db3",
       "executable": false
     },
     "src/ptpd.c": {
-      "sha256": "4cfe74b33df39d93f49f96f5d201056121202e084c1aff53514c6fa3fe377b35",
+      "sha256": "b2ade1906d240304a45a3843320dd66c1666e21f8c8b61e8a5a44789da9ba2f4",
       "executable": false
     },
     "src/ptpd.h": {
-      "sha256": "2d54dd16517acfd8430e1fcc17a2023915c158e9de5b748c4c81ce0c5ad5b122",
+      "sha256": "338ac2e3adc7b9d14fb6513413490b358af4caa03007e91ed757ccbb20b953d0",
       "executable": false
     },
     "src/remote_pairing.c": {

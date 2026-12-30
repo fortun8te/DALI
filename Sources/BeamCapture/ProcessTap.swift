@@ -187,11 +187,9 @@ public final class ProcessTap: @unchecked Sendable {
     public var onInvalidated: ((String) -> Void)?
     public var excludeOwnProcess = false
 
-    public var callbackCount: Int { context?.callbacks.load(ordering: .relaxed) ?? 0 }
     public var overrunCount: Int {
         (context?.overruns.load(ordering: .relaxed) ?? 0) + (context?.staleRecords.load(ordering: .relaxed) ?? 0)
     }
-    public var layoutErrorCount: Int { context?.layoutErrors.load(ordering: .relaxed) ?? 0 }
 
     private let stopping = Atomic<Bool>(false), invalidated = Atomic<Bool>(false), eventGeneration = Atomic<Int>(0)
     private var anchorUID: String?, excludedCallObjects: Set<AudioObjectID>?, ownExcludedObject: AudioObjectID?
@@ -202,10 +200,8 @@ public final class ProcessTap: @unchecked Sendable {
     private static let liveAggregates = Mutex<Set<AudioObjectID>>([])
     private static let quarantinedContexts = Mutex<[ObjectIdentifier: TapContext]>([:])
     private static let teardownFailures = Atomic<Int>(0)
-    public static var teardownFailureCount: Int { teardownFailures.load(ordering: .relaxed) }
 
     public init() {}
-    public static func ownProcessObjectExists() -> Bool { (try? processObject(for: getpid())) != nil }
 
     private func ownExclusion() -> [AudioObjectID] {
         guard excludeOwnProcess else { return [] }
