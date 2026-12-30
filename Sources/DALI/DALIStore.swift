@@ -709,10 +709,22 @@ final class DALIStore {
                 dlog("ready: engine answering \(StartupTiming.label(milliseconds: engineMs)) after launch, \(found) speaker(s) listed after \(StartupTiming.label(milliseconds: total))")
             }
             await reconcileEngineState()
+            greetSpeakers()
         } catch {
             dlog("engine failed to start \(launchToReadyMs.map { StartupTiming.label(milliseconds: $0) } ?? "?") after launch: \(error)")
             guard !phase.isOn else { return }
             phase = .error("The audio engine could not start.\n\(error)")
+        }
+    }
+
+    private func greetSpeakers() {
+        for name in speakers.filter(\.enabled).map(\.name) {
+            Task { [weak self] in
+                let began = Date()
+                let reached = await SpeakerGreeting.reach(name)
+                let ms = StartupTiming.milliseconds(from: began)
+                self?.dlog("\(name) \(reached ? "reachable" : "not reachable") after \(StartupTiming.label(milliseconds: ms))")
+            }
         }
     }
 

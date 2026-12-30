@@ -514,15 +514,29 @@ final class RoomSessionControllerTests: XCTestCase {
         XCTAssertEqual(fixture.calls.last, "resume:false")
     }
 
+    func testStartNoticesPlaybackAndSpeakersWithoutALongPoll() async throws {
+        let fixture = Fixture()
+        fixture.playing = { _ in fixture.time >= 0.15 }
+        fixture.outputsForSelection = { _ in
+            fixture.time >= 0.75 ? [Fixture.ready("front"), Fixture.ready("back")]
+                : [Fixture.warming("front"), Fixture.warming("back")]
+        }
+        let controller = fixture.makeController()
+        let result = try await controller.start(using: fixture.dependencies)
+        XCTAssertEqual(result?.missing, [])
+        XCTAssertLessThan(fixture.time, 0.9, "Live within a tenth of a second or so of the speakers connecting")
+        await controller.invalidateAndStop().value
+    }
+
     func testBoundedManualPlaybackFallbackToleratesAutostartRace() async throws {
         let fixture = Fixture()
-        fixture.playing = { $0 > 8 }
+        fixture.playing = { _ in fixture.uriReads == 3 }
         fixture.trackURI = { $0 > 2 ? "pipe:beam.pipe" : nil }
         fixture.manualPlayError = RoomSessionController.Failure.notPlaying
         let controller = fixture.makeController()
         let result = try await controller.start(using: fixture.dependencies)
         XCTAssertEqual(result?.missing, [])
-        XCTAssertEqual(fixture.playbackReads, 10)
+        XCTAssertEqual(fixture.time, 5, accuracy: 0.2, "4 s for autostart, then two waits for the pipe")
         XCTAssertEqual(fixture.uriReads, 3)
         XCTAssertTrue(fixture.calls.contains("play:pipe:beam.pipe"))
         let rescan = try XCTUnwrap(fixture.calls.firstIndex(of: "rescan"))
@@ -537,7 +551,7 @@ final class RoomSessionControllerTests: XCTestCase {
         let controller = fixture.makeController()
         let error = await failure(controller, fixture: fixture)
         XCTAssertEqual(error, .notPlaying)
-        XCTAssertEqual(fixture.playbackReads, 14)
+        XCTAssertEqual(fixture.time, 10, accuracy: 0.3, "4 s for autostart, 3 s for the pipe, 3 s after playing it")
         XCTAssertEqual(fixture.uriReads, 6)
         XCTAssertEqual(fixture.reads, 0, "Readiness is meaningful only after playback starts")
         XCTAssertFalse(fixture.captureRunning)
@@ -568,7 +582,7 @@ final class RoomSessionControllerTests: XCTestCase {
         let error = await failure(controller, fixture: fixture)
         XCTAssertEqual(error, .notPlaying)
         XCTAssertEqual(fixture.captures, 2)
-        XCTAssertEqual(fixture.playbackReads, 15)
+        XCTAssertEqual(fixture.time, 8.5, accuracy: 0.3)
         XCTAssertEqual(controller.state, .failed)
         XCTAssertFalse(fixture.captureRunning)
         XCTAssertEqual(fixture.calls.last, "resume:false")
@@ -580,7 +594,7 @@ final class RoomSessionControllerTests: XCTestCase {
         let controller = fixture.makeController()
         let error = await failure(controller, fixture: fixture)
         XCTAssertEqual(error, .notPlaying)
-        XCTAssertEqual(fixture.playbackReads, 15)
+        XCTAssertEqual(fixture.time, 7, accuracy: 0.3)
         XCTAssertGreaterThan(fixture.reads, 0)
         XCTAssertEqual(controller.state, .failed)
         XCTAssertFalse(fixture.captureRunning)
