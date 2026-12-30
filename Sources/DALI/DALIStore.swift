@@ -710,7 +710,8 @@ final class DALIStore {
             }
             await reconcileEngineState()
             greetSpeakers()
-            await waitForChosenSpeakers()
+            await waitForChosenSpeakers(refresh: { await self.refreshSpeakers() },
+                                        pause: { try? await Task.sleep(for: .milliseconds(250)) })
         } catch {
             dlog("engine failed to start \(launchToReadyMs.map { StartupTiming.label(milliseconds: $0) } ?? "?") after launch: \(error)")
             guard !phase.isOn else { return }
@@ -720,11 +721,13 @@ final class DALIStore {
 
     /// The engine often answers just before it has found the speakers. Without a second look an
     /// idle window keeps showing them as unavailable until Play is pressed.
-    private func waitForChosenSpeakers() async {
-        for _ in 0..<24 {
-            guard !phase.isOn, speakers.contains(where: { $0.enabled && !$0.available }) else { return }
-            try? await Task.sleep(for: .milliseconds(250))
-            await refreshSpeakers()
+    func waitForChosenSpeakers(refresh: () async -> Void, pause: () async -> Void) async {
+        func missing() -> Bool { !phase.isOn && speakers.contains { $0.enabled && !$0.available } }
+        for _ in 0..<24 where missing() {
+            await pause()
+            // Play looks for the speakers itself.
+            guard missing() else { return }
+            await refresh()
         }
     }
 
