@@ -15,7 +15,7 @@ brew install xcodegen node automake autoconf libtool pkg-config gettext gperf bi
 
 The engine build uses the source snapshots included in this repository. It builds dependencies into the checkout and vendors the engine without sudo. It does not change a running DALI or a saved room. The current engine dependency recipe follows upstream macOS guidance; a fresh-machine build still needs validation and package versions can change.
 
-`build/distribution/DALI-arm64.zip` contains the development app. The default signature is ad-hoc and the app is not notarized. Use it as a developer build; do not remove macOS security checks or describe it as ready for general download. See [release requirements](releasing.md) for Developer ID signing.
+`build/distribution/DALI-arm64.zip` contains the development app. It is signed with "Superapp Local Signing" when that certificate is in the keychain (so macOS keeps its permissions between installs), otherwise ad-hoc, and never notarized. On Michael's Mac install with `scripts/install-local.sh`. Use it as a developer build; do not remove macOS security checks or describe it as ready for general download. See [release requirements](releasing.md) for Developer ID signing.
 
 To compile the UI without building the engine:
 

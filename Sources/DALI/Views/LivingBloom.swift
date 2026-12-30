@@ -15,7 +15,8 @@ struct LivingBloom: View {
     private var active: Bool { (store.phase == .streaming && !store.roomIsQuiet) || store.phase == .starting }
 
     var body: some View {
-        BloomLight(store: store, running: !reduceMotion && visible && (active || pointer != nil), calm: reduceMotion, pointer: pointer)
+        // Pointer changes already wake the renderer until the glow settles.
+        BloomLight(store: store, running: !reduceMotion && visible && active, calm: reduceMotion, pointer: pointer)
             .allowsHitTesting(false).accessibilityHidden(true)
     }
 }

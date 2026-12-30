@@ -65,11 +65,23 @@ class LightView: NSView {
         wake()
     }
 
+    private var token: NSObjectProtocol?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let token { NotificationCenter.default.removeObserver(token) }
+        token = window.map { NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: $0, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.wake() }
+        } }
+        wake()
+    }
+    /// Covered, hidden, minimised or on another desktop: the music goes on, the drawing does not.
+    private var unseen: Bool { window.map { !$0.occlusionState.contains(.visible) } ?? false }
+
     func wake() { if window != nil || superview != nil { LightClock.shared.add(self) } }
 
     /// False when there is nothing left to move.
     fileprivate func step(_ now: Date) -> Bool {
-        guard bounds.width > 1, store != nil else { last = nil; return false }
+        guard bounds.width > 1, store != nil, !unseen else { last = nil; return false }
         let dt = min(max(last.map { now.timeIntervalSince($0) } ?? 1 / LightClock.fps, 0), 0.1)
         last = now
         let settled = advance(dt, now: now)

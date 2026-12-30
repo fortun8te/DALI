@@ -6,6 +6,12 @@ ROOT="$PWD"
 # Every distributable build must pass app, setup, and browser compatibility checks.
 ./scripts/check.sh
 OUT="${DALI_RELEASE_DIR:-$ROOT/build/distribution}"
+# 26 Dec 2026: an ad-hoc copy loses its macOS permissions at every install, so the local certificate is the
+# default on a Mac that has it. DALI_SIGN_IDENTITY=- still makes an ad-hoc build.
+LOCAL_IDENTITY='Superapp Local Signing'
+if [ -z "${DALI_SIGN_IDENTITY:-}" ] && security find-identity -p codesigning | grep "\"$LOCAL_IDENTITY\"" >/dev/null; then
+  DALI_SIGN_IDENTITY="$LOCAL_IDENTITY"
+fi
 IDENTITY="${DALI_SIGN_IDENTITY:--}"
 ARCH="${DALI_ARCH:-arm64}"
 mkdir -p "$OUT"
@@ -45,7 +51,8 @@ if [ -d licenses ]; then cp -R licenses "$APP/Contents/Resources/ThirdPartyLicen
 # (verified 2026-12-06: the owntone helper crash-looped at launch until the
 # runtime flag was dropped from the ad-hoc signature).
 SIGN_ARGS=(--force --sign "$IDENTITY")
-if [ "$IDENTITY" != '-' ]; then SIGN_ARGS+=(--options runtime --timestamp); fi
+# A local certificate has no Team ID either, so it gets no hardened runtime for the same reason.
+if [[ "$IDENTITY" == 'Developer ID Application:'* ]]; then SIGN_ARGS+=(--options runtime --timestamp); fi
 for binary in "$APP/Contents/Helpers/owntone/lib/"*.dylib "$APP/Contents/Helpers/owntone/lib/"*.so "$APP/Contents/Helpers/owntone/owntone"; do
   codesign "${SIGN_ARGS[@]}" "$binary"
 done
