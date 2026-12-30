@@ -407,8 +407,8 @@ private struct CaptureLifecycleTests {
         try await capture.startAsync(fifoPath: fixture.path)
         defer { capture.stop() }
         factory.latest.emit(value: 0.5, rate: 44100)
-        try await eventually { capture.level > 0 }
-        let before = capture.readLevels().level
+        var before = 0.0
+        try await eventually { before = capture.readLevels().level; return before > 0 }
         let count = capture.publicationProgress.publishedBuffers
         try await Task.sleep(for: .milliseconds(550))
         try expect(capture.digitalSilenceSeconds >= 0.2, "Keepalive zeros did not advance silence clock")

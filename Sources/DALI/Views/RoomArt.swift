@@ -318,9 +318,6 @@ enum RoomArt {
 
 func clamp01(_ x: Double) -> Double { min(max(x, 0), 1) }
 func easeOutCubic(_ x: Double) -> Double { let v = clamp01(x); return 1 - pow(1 - v, 3) }
-func easeInOutCubic(_ x: Double) -> Double {
-    let v = clamp01(x); return v < 0.5 ? 4 * v * v * v : 1 - pow(-2 * v + 2, 3) / 2
-}
 func smoothstep(_ x: Double) -> Double { let v = clamp01(x); return v * v * (3 - 2 * v) }
 
 /// Shortest signed angle, so a fraction of a turn never goes the long way.

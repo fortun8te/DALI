@@ -85,7 +85,6 @@ struct AppControllerRegression {
         defaults.set(40.0, forKey: "dali.vol.Back fixture")
         defaults.set(1.0, forKey: "dali.gain.Front fixture")
         defaults.set(75.0, forKey: "dali.delayTrimMs")
-        defaults.set("mirror", forKey: "dali.mode")
         defaults.set("keep", forKey: "unrelated.preference")
 
         do {
@@ -277,16 +276,6 @@ struct AppControllerRegression {
             replayed = await replay { room.streamGeneration += 1 }
             try expect(!replayed, "a stale probe must not touch the new session")
             room.phase = .idle
-            room.mode = .player
-            room.phase = .streaming
-            room.isPlaying = false
-            replayed = await room.needsNetworkReplay(generation: room.streamGeneration, readOutputs: { allDown },
-                readPlayer: { "pause" }, settle: {})
-            try expect(!replayed, "leave a paused player alone")
-            try expect(room.statusText == "Paused" && room.primaryVerb == "Resume",
-                       "an intentionally paused player cannot show Live")
-            room.phase = .idle
-            room.mode = .mirror
         }
         do {
             let ui = DALIStore(defaults: defaults, backendEnabled: false)
@@ -534,7 +523,7 @@ struct AppControllerRegression {
         let muteWrites = await transport.snapshot()
         try expect(muteWrites.suffix(2).allSatisfy { $0.value == 0 } && store.captureMasterGain == 0,
                "zero master mutes receiver commands and captured PCM")
-        try expect(store.statusText == "Muted" && store.roomChrome.menuLabel == "Room muted",
+        try expect(store.statusText == "Muted",
                    "zero master must not tell the user the room is playing")
         store.systemVolume = 1.0 / 16
         try await waitUntil({ await transport.snapshot().count == beforeMute + 4 }, "unmute restores V1 receiver commands for the current master")
@@ -587,14 +576,14 @@ struct AppControllerRegression {
         store.setRelVolume(.nan, for: store.back!)
         store.setGain(.infinity, for: store.back!)
         try expect(store.back!.relVolume == 65 && store.back!.gain == 1.5, "nonfinite input does not poison controller state")
-        store.source = .app(pid: 1234, name: "Player fixture")
+        store.chooseSource(.app(pid: 1234, name: "Player fixture"))
         try await waitUntil({
             let writes = await transport.snapshot()
             return writes.last(where: { $0.id == "front" })?.value == 20 &&
                 writes.last(where: { $0.id == "back" })?.value == 20
         }, "selected-app source immediately submits its receiver reference plan")
         try expect(store.captureMasterGain == 1, "selected-app source switches the shared PCM gain to unity")
-        store.source = .system
+        store.chooseSource(.system)
         try await waitUntil({ await transport.snapshot().last(where: { $0.id == "front" })?.value == 8 },
                             "system source immediately submits its receiver reference plan")
         try expect(store.captureMasterGain == 1, "system source restores hardware master control without double attenuation")
@@ -604,13 +593,13 @@ struct AppControllerRegression {
         store.volumeLimit = .nan
         try expect(store.volumeLimit == 100, "nonfinite ceiling preserves the last valid bound")
 
-        store.source = .app(pid: 1234, name: "Player fixture")
+        store.chooseSource(.app(pid: 1234, name: "Player fixture"))
         try expect(store.captureMasterGain == 1 && defaults.string(forKey: "dali.sourceApp") == "Player fixture",
                "selected-app source retains unity PCM and persists only the fixture name")
-        store.source = .spotify
-        try expect(store.captureMasterGain == 1 && defaults.string(forKey: "dali.sourceApp") == "Spotify",
-               "Spotify source does not inherit system-master attenuation")
-        store.source = .system
+        store.chosenAppQuit()
+        try expect(store.source == .system && defaults.string(forKey: "dali.sourceApp") == "Player fixture",
+               "when the chosen app quits the room plays everything, but the choice is remembered")
+        store.chooseSource(.system)
         try expect(store.captureMasterGain == 1 && defaults.string(forKey: "dali.sourceApp") == "",
                "system source restores V1 master control before capture starts")
         store.delayTrimMs = 900

@@ -40,10 +40,11 @@ enum ExtensionInstaller {
         guard let data = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               manifest["manifest_version"] as? Int == 3,
-              manifest["version"] is String,
-              fm.fileExists(atPath: source.appendingPathComponent("background.js").path),
-              fm.fileExists(atPath: source.appendingPathComponent("content.js").path),
-              fm.fileExists(atPath: source.appendingPathComponent("beacon.js").path)
+              manifest["version"] is String
+        else { throw InstallError.invalidManifest }
+        // Chrome refuses the whole extension when one declared file is missing.
+        let runtimeNames = runtimeFiles(manifest)
+        guard runtimeNames.allSatisfy({ fm.fileExists(atPath: source.appendingPathComponent($0).path) })
         else { throw InstallError.invalidManifest }
 
         let parent = destination.deletingLastPathComponent()
@@ -59,20 +60,16 @@ enum ExtensionInstaller {
         let staged = parent.appendingPathComponent(".ChromeExtension-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staged, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staged) }
-        let runtimeNames = ["manifest.json", "background.js", "content.js", "beacon.js", "icons", "LICENSE"]
         for name in runtimeNames {
-            let file = source.appendingPathComponent(name)
-            if fm.fileExists(atPath: file.path) {
-                try fm.copyItem(at: file, to: staged.appendingPathComponent(name))
-            }
+            let copy = staged.appendingPathComponent(name)
+            try fm.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: source.appendingPathComponent(name), to: copy)
         }
         if fm.fileExists(atPath: destination.path) {
             // Do not rewrite unchanged resources every time DALI opens.
-            let changed = runtimeNames.contains { name in
-                let old = destination.appendingPathComponent(name)
-                let new = staged.appendingPathComponent(name)
-                return !fm.contentsEqual(atPath: old.path, andPath: new.path)
-                    && (fm.fileExists(atPath: old.path) || fm.fileExists(atPath: new.path))
+            let changed = runtimeNames.contains {
+                !fm.contentsEqual(atPath: destination.appendingPathComponent($0).path,
+                                  andPath: staged.appendingPathComponent($0).path)
             }
             guard changed else { return destination }
             _ = try fm.replaceItemAt(destination, withItemAt: staged, options: .usingNewMetadataOnly)
@@ -80,5 +77,21 @@ enum ExtensionInstaller {
             try fm.moveItem(at: staged, to: destination)
         }
         return destination
+    }
+
+    /// Everything the manifest names, plus beacon.js, which background.js imports.
+    /// scripts/package-extension.py builds the same list for the app bundle.
+    private static func runtimeFiles(_ manifest: [String: Any]) -> [String] {
+        var files: Set<String> = ["manifest.json", "beacon.js", "background.js", "content.js"]
+        if let worker = (manifest["background"] as? [String: Any])?["service_worker"] as? String { files.insert(worker) }
+        for script in manifest["content_scripts"] as? [[String: Any]] ?? [] {
+            files.formUnion(script["js"] as? [String] ?? [])
+            files.formUnion(script["css"] as? [String] ?? [])
+        }
+        files.formUnion((manifest["icons"] as? [String: String] ?? [:]).values)
+        for entry in manifest["web_accessible_resources"] as? [[String: Any]] ?? [] {
+            files.formUnion(entry["resources"] as? [String] ?? [])
+        }
+        return files.sorted()
     }
 }

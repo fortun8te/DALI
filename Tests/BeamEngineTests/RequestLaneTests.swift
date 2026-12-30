@@ -57,7 +57,7 @@ final class RequestLaneTests: XCTestCase {
         let requestCopy = request
         return Task {
             do { return .success(try await lane.send(requestCopy, deadline: deadline,
-                epoch: selectedEpoch, coalesceKey: key, writeKind: read ? nil : "volume")) }
+                epoch: selectedEpoch, coalesceKey: key, isWrite: !read)) }
             catch { return .failure(error) }
         }
     }
@@ -109,7 +109,6 @@ final class RequestLaneTests: XCTestCase {
         let observed = await transport.observation
         XCTAssertEqual(observed.requests.map { $0.url!.lastPathComponent }, ["first", "v99"])
         XCTAssertEqual(observed.maxActive, 1)
-        XCTAssertEqual(lane.totalWrites, 2)
     }
 
     func testLateReplyAfterDeadlineDrainsBeforeNextCommand() async throws {

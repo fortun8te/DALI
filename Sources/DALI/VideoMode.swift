@@ -1,8 +1,7 @@
-import Foundation
-import SwiftUI
-import Observation
-import CoreAudio
 import AudioToolbox
+import CoreAudio
+import Foundation
+import Observation
 
 struct WiredOutputDevice: Equatable, Identifiable, Sendable {
     let id: AudioObjectID
@@ -237,7 +236,6 @@ extension DALIStore {
     var videoMode: VideoModeState { VideoModeState.shared }
     var isVideoMode: Bool { videoMode.isActive }
     var wiredDeviceName: String? { videoMode.wiredDeviceName }
-    var videoModeUnavailableReason: String? { videoMode.isAvailable ? nil : "Connect the POWERNODE by USB-C" }
 
     @discardableResult
     func enterVideoMode() -> Bool {
@@ -245,7 +243,7 @@ extension DALIStore {
         let result = videoMode.enter(beforeSwitch: { [syncBeacon] in
             syncBeacon.publish(streaming: false, delaySeconds: nil)
         }, stopRoom: {
-            if phase.isOn { playerMode ? stopPlayback() : stopStream() }
+            if phase.isOn { stopStream() }
         })
         if !result, wasStreaming, phase == .streaming {
             syncBeacon.publish(streaming: true, delaySeconds: roomDelaySec)
@@ -260,33 +258,3 @@ extension DALIStore {
     }
 }
 
-struct VideoModeControl: View {
-    @Environment(DALIStore.self) private var store
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider().overlay(Color.hairline)
-            Toggle("Desk mode (wired, lip-sync)", isOn: Binding(
-                get: { store.isVideoMode },
-                set: { if $0 { store.enterVideoMode() } else { store.exitVideoMode() } }))
-                .font(.bodyBase)
-                .foregroundStyle(store.videoMode.isAvailable ? Color.paper : Color.paper35)
-                .toggleStyle(.switch).controlSize(.small).tint(.accentBlue)
-                .disabled(!store.videoMode.isAvailable && !store.videoMode.isActive)
-            Text(blurb)
-                .font(.badge)
-                .foregroundStyle(store.videoMode.lastError != nil ? Color.amber : Color.paper35)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .onAppear { store.videoMode.refresh() }
-    }
-
-    private var blurb: String {
-        if let error = store.videoMode.lastError { return error }
-        if let reason = store.videoModeUnavailableReason { return "\(reason) to play at ~14 ms." }
-        let name = store.wiredDeviceName ?? "the amp"
-        return store.isVideoMode
-            ? "Playing through \(name) over USB-C at ~14 ms. The Sonos is silent until you turn this off and press play."
-            : "Sends everything to \(name) over USB-C at ~14 ms — real lip sync. Stops the stream; the back speakers go quiet."
-    }
-}

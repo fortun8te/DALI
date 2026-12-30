@@ -1,11 +1,8 @@
-
 import Foundation
-import AVFoundation
 import SwiftUI
 import CoreWLAN
 import Observation
 import Network
-import SystemConfiguration
 
 enum StreamPhase: Equatable {
     case idle
@@ -100,46 +97,45 @@ final class DALIStore {
     /// Other rooms that turned DALI away. Cleared when they are tried again.
     var refusedRooms: Set<String> = []
 
-
     enum AudioSource: Equatable {
         case system
         case app(pid: pid_t, name: String)
-        case spotify  // Spotify Connect receiver — appears as native device in Spotify app
 
         var label: String {
             switch self {
             case .system: return "All audio"
             case .app(_, let name): return name
-            case .spotify: return "Spotify Connect"
             }
         }
         var tapSource: ProcessTap.Source {
             switch self {
             case .system: return .system
             case .app(let pid, _): return .process(pid)
-            case .spotify:
-                if let spotifyApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.spotify.client" }) {
-                    return .process(spotifyApp.processIdentifier)
-                }
-                return .system
             }
         }
     }
-    var source: AudioSource = .system {
+    /// What the room plays right now. Set it through `chooseSource`, which also remembers the choice.
+    private(set) var source: AudioSource = .system {
         didSet {
             guard oldValue != source else { return }
-            switch source {
-            case .system: preferences.set("", forKey: "dali.sourceApp")
-            case .app(_, let name): preferences.set(name, forKey: "dali.sourceApp")
-            case .spotify: preferences.set("Spotify", forKey: "dali.sourceApp")
-            }
             scheduleVolumePush()
-            guard backendEnabled else { return }
-            if phase.isOn, !playerMode {
-                stopStream()
-                startStream(reason: "source changed")
-            }
+            guard backendEnabled, phase.isOn else { return }
+            stopStream()
+            startStream(reason: "source changed")
         }
+    }
+
+    func chooseSource(_ choice: AudioSource) {
+        switch choice {
+        case .system: preferences.set("", forKey: "dali.sourceApp")
+        case .app(_, let name): preferences.set(name, forKey: "dali.sourceApp")
+        }
+        source = choice
+    }
+
+    /// The chosen app quit: play everything for now, but keep the choice for the next start.
+    func chosenAppQuit() {
+        source = .system
     }
 
     func resolveSavedSource() {
@@ -253,7 +249,6 @@ final class DALIStore {
         case idle
         case starting
         case live
-        case paused
         case catchingUp
         case muted
         case speakerOut
@@ -262,7 +257,6 @@ final class DALIStore {
         var pillLabel: String {
             switch self {
             case .live: return "LIVE"
-            case .paused: return "PAUSED"
             case .muted: return "MUTED"
             case .catchingUp: return "CATCHING UP"
             case .speakerOut: return "SPEAKER OUT"
@@ -271,29 +265,7 @@ final class DALIStore {
             }
         }
 
-        var menuLabel: String {
-            switch self {
-            case .live: return "Playing in the room"
-            case .paused: return "Playback paused"
-            case .muted: return "Room muted"
-            case .catchingUp: return "Getting a speaker back…"
-            case .speakerOut: return "A speaker dropped out"
-            case .starting: return "Connecting…"
-            case .error(let m): return m
-            case .idle: return "Idle"
-            }
-        }
-
-        var isBreathing: Bool { self == .live }
-        var isAlert: Bool {
-            switch self {
-            case .speakerOut, .error: return true
-            default: return false
-            }
-        }
     }
-
-    var ptpDegraded = false
 
     var roomChrome: RoomChrome {
         switch phase {
@@ -301,12 +273,8 @@ final class DALIStore {
         case .starting: return .starting
         case .error(let m): return .error(m)
         case .streaming:
-            if ptpDegraded, speakers.filter(\.enabled).count > 1 {
-                return .error("PTP unavailable — sync degraded")
-            }
             let enabled = speakers.filter(\.enabled)
             if enabled.isEmpty { return .error("Choose a speaker in Room settings") }
-            if playerMode && !isPlaying { return .paused }
             let volume = roomVolumePlan
             if volume.pcmGain == 0 || volume.hardware.values.allSatisfy({ $0 == 0 }) { return .muted }
             if enabled.contains(where: { !$0.available }) { return .speakerOut }
@@ -315,7 +283,6 @@ final class DALIStore {
             return .live
         }
     }
-
 
     // MARK: extension-shared state
     var flightTask: Task<Void, Never>?
@@ -336,15 +303,6 @@ final class DALIStore {
     var lastTeardownAt = Date.distantPast
     var lastEngineStartAt = Date.distantPast
     var teardownTask: Task<Void, Never>?
-    var library: [LibraryAlbum] = []
-    var hasQueue = false
-    var isPlaying = false
-    var nowTitle = ""
-    var nowArtist = ""
-    var nowProgress: Double = 0          // 0...1 through the current track
-    var nowTask: Task<Void, Never>?
-    var playerCommandGeneration = 0
-    var startingPlayback = false
     var sleepResume: SleepResume?
     var wakeTask: Task<Void, Never>?
     var wakeTaskID: UUID?
@@ -373,7 +331,6 @@ final class DALIStore {
     var audioCut = false
     var cutExpiry: Task<Void, Never>?
     var extensionCut = false
-    var silenceCut = false
     var cutArmedAt: Date?
     var cutOverridden = false
     var cutDisbeliefLogged = false
@@ -381,10 +338,7 @@ final class DALIStore {
     var roomMutedByCut = false
     var captureMasterGain = 1.0
     var healthPollDeferrals = 0
-    var lastWriteReportAt = Date()
-    var lastWriteReportTotal = 0
     var lastOffsetWriteAt: [String: Date] = [:]
-    var engineWritesPerMin: Double = 0
     var troubleStrikes: [String: Int] = [:]
     var resumeFailStreak = 0
     var resumeCooldownUntil = Date.distantPast
@@ -427,13 +381,6 @@ final class DALIStore {
     @ObservationIgnored var muteHold = MuteHold()
     @ObservationIgnored var muteRecheck: Task<Void, Never>?
 
-    var mode: RoomMode = .mirror {
-        didSet {
-            guard oldValue != mode else { return }
-            preferences.set(mode.rawValue, forKey: "dali.mode")
-            if phase.isOn { oldValue == .player ? stopPlayback() : stopStream() }
-        }
-    }
     var surround: Bool {
         didSet {
             guard surround != oldValue else { return }
@@ -457,7 +404,6 @@ final class DALIStore {
     // MARK: engine plumbing (supervisor MUST be retained here)
     var config: OwnToneConfig
     let supervisor: EngineSupervisor
-    let spotifySupervisor: SpotifySupervisor
     let api = BeamAPI()
     let capture: CaptureController
     let roomSession = RoomSessionController()
@@ -516,11 +462,13 @@ final class DALIStore {
     }
     func dlog(_ msg: String) { if backendEnabled { Self.dlog(msg) } }
 
-    static func savedStartBufferMs() -> Int {
+    func savedStartBufferMs() -> Int { Self.startBufferMs(defaults: preferences) }
+
+    static func startBufferMs(defaults: UserDefaults) -> Int {
         let wifi = CWWiFiClient.shared().interface()
         let rssi = wifi?.rssiValue()
         let is24 = wifi?.wlanChannel()?.channelBand == .band2GHz
-        let until = UserDefaults.standard.double(forKey: lossBufferKey)
+        let until = defaults.double(forKey: lossBufferKey)
         return BufferPolicy.startBufferMs(rssi: rssi, is24GHz: is24,
                                           lossRaisedUntil: until > 0 ? Date(timeIntervalSince1970: until) : nil)
     }
@@ -553,8 +501,8 @@ final class DALIStore {
             if packetLoss.record(report, at: now) {
                 packetLoss.reset()
                 let until = now.addingTimeInterval(BufferPolicy.lossMemorySeconds)
-                UserDefaults.standard.set(until.timeIntervalSince1970, forKey: Self.lossBufferKey)
-                let next = Self.savedStartBufferMs()
+                preferences.set(until.timeIntervalSince1970, forKey: Self.lossBufferKey)
+                let next = savedStartBufferMs()
                 dlog("packet loss to \(report.device) (\(report.resendRequests) resends asked, \(report.resendSuppressed) too late): the next start uses a \(next) ms buffer")
             }
         }
@@ -632,7 +580,7 @@ final class DALIStore {
 
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("DALI/engine")
-        let cfg = OwnToneConfig(rootDir: root, startBufferMs: Self.savedStartBufferMs())
+        let cfg = OwnToneConfig(rootDir: root, startBufferMs: Self.startBufferMs(defaults: defaults))
         config = cfg
 
         let bundled = Bundle.main.bundleURL
@@ -640,15 +588,7 @@ final class DALIStore {
         let override = ProcessInfo.processInfo.environment["DALI_ENGINE_BINARY"]
         let binary = override.map { URL(fileURLWithPath: $0) } ?? bundled
         supervisor = EngineSupervisor(binary: binary, config: cfg)
-        let spotifyCache = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DALI/spotify-cache")
-        spotifySupervisor = SpotifySupervisor(
-            deviceName: "DALI",
-            pipePath: cfg.pipePath,
-            cacheDir: spotifyCache
-        )
         delayTrimMs = defaults.double(forKey: "dali.delayTrimMs")
-        mode = RoomMode(rawValue: defaults.string(forKey: "dali.mode") ?? "") ?? .mirror
         applyRoomDelay()
         applyMasterGain()
         if !backendEnabled { return }
@@ -679,15 +619,11 @@ final class DALIStore {
         CallRouter.shared.start(self)
         systemVolume = 0
         desiredSystemVolume = 0
-        volumeObserver.start(onChange: { @Sendable [weak self] new, prev in
+        volumeObserver.start(onChange: { @Sendable [weak self] new, _ in
             Task { @MainActor in
-                guard let self, new.isFinite, prev.isFinite else { return }
+                guard let self, new.isFinite else { return }
                 self.desiredSystemVolume = min(max(new, 0), 1)
-                if new < prev - 0.001 {
-                    self.systemVolume = self.desiredSystemVolume
-                } else {
-                    self.startSysVolRamp()
-                }
+                self.systemVolume = self.desiredSystemVolume
             }
         })
     }
@@ -737,12 +673,8 @@ final class DALIStore {
     @ObservationIgnored private lazy var volumeObserver = SystemVolumeObserver()
     var desiredSystemVolume: Double = 0.5
 
-    func startSysVolRamp() {
-        systemVolume = desiredSystemVolume
-    }
-
     /// Menu bar volume slider: writes the Mac output volume, which is the
-    /// room master in mirror mode. The observer callback then confirms the
+    /// room master. The observer callback then confirms the
     /// value back into `desiredSystemVolume`/`systemVolume`.
     func setSystemVolume(_ v: Double) {
         guard v.isFinite else { return }
@@ -771,15 +703,12 @@ final class DALIStore {
             try await supervisor.start()
             lastEngineStartAt = Date()
             let engineMs = launchToReadyMs
-            ptpDegraded = await supervisor.ptpAvailable == false
-            if ptpDegraded { dlog("PTP degraded — front/back sync may drift (NTP-only)") }
             await refreshSpeakers()
             let found = speakers.filter { $0.available }.count
             if let engineMs, let total = launchToReadyMs {
                 dlog("ready: engine answering \(StartupTiming.label(milliseconds: engineMs)) after launch, \(found) speaker(s) listed after \(StartupTiming.label(milliseconds: total))")
             }
             await reconcileEngineState()
-            await loadLibrary()
         } catch {
             dlog("engine failed to start \(launchToReadyMs.map { StartupTiming.label(milliseconds: $0) } ?? "?") after launch: \(error)")
             guard !phase.isOn else { return }
@@ -796,10 +725,6 @@ final class DALIStore {
         }
     }
 
-    // MARK: engine release for the Apple AirPlay sender
-
-    var engineReleased = false
-
     func shutdown() async {
         guard backendEnabled else { return }
         stopStream()
@@ -811,10 +736,6 @@ final class DALIStore {
 
     func restartEngine() {
         guard backendEnabled else { return }
-        guard !engineReleased else {
-            dlog("engine restart ignored: the engine is released to the Apple AirPlay sender")
-            return
-        }
         guard !engineRestartInFlight else {
             dlog("engine restart ignored: one already in flight")
             return
@@ -826,17 +747,15 @@ final class DALIStore {
         dlog("engine restart requested (phase \(phase == .streaming ? "streaming" : "idle/error"))")
         lastTeardownAt = Date()
         engineRestartInFlight = true
-        let resumeMirror = phase == .streaming && !playerMode
+        let resumeRoom = phase == .streaming
         streamGeneration += 1
         let generation = streamGeneration
         healthTask?.cancel(); healthTask = nil
         levelTask?.cancel(); levelTask = nil
         flightTask?.cancel(); flightTask = nil
-        nowTask?.cancel(); nowTask = nil
         fading = false
         captureWatchdogInFlight = false
         captureStallRestartUsed = false
-        if playerMode { hasQueue = false; isPlaying = false }
         for i in speakers.indices { speakers[i].health = .off }
         phase = .starting
         let sessionCleanup = roomSession.invalidateAndStop()
@@ -844,11 +763,10 @@ final class DALIStore {
             defer { engineRestartInFlight = false }
             await sessionCleanup.value
             await teardownTask?.value
-            await stopSpotify()
             guard generation == streamGeneration else { return }
             await stopCaptureOffMain()
             config = OwnToneConfig(rootDir: config.rootDir,
-                                   startBufferMs: Self.savedStartBufferMs())
+                                   startBufferMs: savedStartBufferMs())
             await supervisor.updateConfig(config)
             await supervisor.setResumePlayback(false)
             try? await api.stop()
@@ -861,7 +779,7 @@ final class DALIStore {
                 guard generation == streamGeneration else { return }
                 phase = .idle
                 engineRestartInFlight = false
-                if resumeMirror { startStream(reason: "engine restart") }
+                if resumeRoom { startStream(reason: "engine restart") }
             } catch {
                 guard generation == streamGeneration else { return }
                 phase = .error("The audio engine could not restart.\n\(error)")
@@ -874,7 +792,7 @@ final class DALIStore {
     var discoveryTask: Task<Void, Never>?
 
     func refreshSpeakers() async {
-        guard backendEnabled, !Self.isPreview, !engineReleased else { return }
+        guard backendEnabled, !Self.isPreview else { return }
         if let inFlight = discoveryTask { await inFlight.value; return }
         isDiscovering = true
         let task = Task { @MainActor in
@@ -931,7 +849,7 @@ final class DALIStore {
                 balanceTrim: preferences.balanceTrim(name: name),
                 masterCurve: preferences.masterCurve(name: name),
                 health: enabled && phase.isOn ? .trouble : .off,
-                available: engineReleased))
+                available: false))
         }
         let sorted = list.sorted {
             rank($0.kind) == rank($1.kind) ? $0.name < $1.name : rank($0.kind) < rank($1.kind)
@@ -965,7 +883,7 @@ final class DALIStore {
     }
 
     func ensureChannelMix() async {
-        guard backendEnabled, !engineReleased else { return }
+        guard backendEnabled else { return }
         while let running = channelMixTask { await running.value }
         let task = Task { @MainActor in
             defer { channelMixTask = nil }
@@ -995,7 +913,6 @@ final class DALIStore {
         channelMixTask = task
         await task.value
     }
-
 
     // MARK: speaker toggles
 
@@ -1057,7 +974,7 @@ final class DALIStore {
                     guard streamIsCurrent(generation),
                           let current = speakers.firstIndex(where: { $0.id == sp.id }) else { return }
                     dlog("Could not join \(sp.name): \(error)")
-                    if sp.kind == .extra, error is BeamAPIError {
+                    if sp.kind == .extra, (error as? BeamAPIError)?.isSpeakerRefusal == true {
                         // It answered no, and will again. Say so instead of retrying forever.
                         refusedRooms.insert(sp.name)
                         speakers[current].enabled = false

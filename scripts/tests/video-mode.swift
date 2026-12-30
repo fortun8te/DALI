@@ -9,26 +9,12 @@ import AudioToolbox
 @MainActor @Observable final class DALIStore {
     enum Phase { case idle, streaming; var isOn: Bool { self == .streaming } }
     var phase = Phase.idle
-    var playerMode = false
-    func stopPlayback() { phase = .idle }
     func stopStream() { phase = .idle }
     func dlog(_ value: String) {}
     final class Beacon { func publish(streaming: Bool, delaySeconds: Double?) {} }
     let syncBeacon = Beacon()
     var roomDelaySec = 0.9
 }
-extension Color {
-    static let hairline = Color.gray
-    static let paper = Color.white
-    static let paper35 = Color.gray
-    static let accentBlue = Color.blue
-    static let amber = Color.orange
-}
-extension Font {
-    static let bodyBase = Font.body
-    static let badge = Font.caption
-}
-
 @MainActor private final class DeskHardware {
     let previous = WiredOutputDevice(id: 1, name: "Fixture Mac", uid: "original")
     let amp = WiredOutputDevice(id: 2, name: "Fixture POWERNODE", uid: "amp")

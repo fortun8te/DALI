@@ -9,9 +9,8 @@ public final class RoomSessionController {
 
     public struct Plan: Equatable, Sendable {
         public let speakers: [Speaker]
-        public let allowsCaptureReset: Bool
-        public init(speakers: [Speaker], allowsCaptureReset: Bool = true) {
-            self.speakers = speakers; self.allowsCaptureReset = allowsCaptureReset
+        public init(speakers: [Speaker]) {
+            self.speakers = speakers
         }
         public var ids: [String] { speakers.map(\.id) }
     }
@@ -253,21 +252,19 @@ public final class RoomSessionController {
                                               dependencies: dependencies, context: context)
         if missing.count < all.count { return missing }
         var recovery = RoomStartupRecovery()
-        if plan.allowsCaptureReset {
-            let outputs = try? await dependencies.outputs(); try context.check()
-            if let outputs, recovery.claimReset(ids: all, missing: missing, outputs: outputs) {
-                dependencies.event(.reset(missing))
-                dependencies.stopCapture(); try context.check()
-                try await dependencies.stopPlayback(); try context.check()
-                try await dependencies.setOutputs([]); try context.check()
-                dependencies.didTearDown()
-                try await dependencies.settle(context); try context.check()
-                try await dependencies.setOutputs(plan.ids); try context.check()
-                try await dependencies.startCapture(context); try context.check()
-                try await ensurePlaying(dependencies, context: context)
-                missing = try await missingOutputs(all, timeout: timing.resetReadiness, dependencies: dependencies, context: context)
-                if missing.count < all.count { return missing }
-            }
+        let outputs = try? await dependencies.outputs(); try context.check()
+        if let outputs, recovery.claimReset(ids: all, missing: missing, outputs: outputs) {
+            dependencies.event(.reset(missing))
+            dependencies.stopCapture(); try context.check()
+            try await dependencies.stopPlayback(); try context.check()
+            try await dependencies.setOutputs([]); try context.check()
+            dependencies.didTearDown()
+            try await dependencies.settle(context); try context.check()
+            try await dependencies.setOutputs(plan.ids); try context.check()
+            try await dependencies.startCapture(context); try context.check()
+            try await ensurePlaying(dependencies, context: context)
+            missing = try await missingOutputs(all, timeout: timing.resetReadiness, dependencies: dependencies, context: context)
+            if missing.count < all.count { return missing }
         }
         for (index, timeout) in [timing.firstReassertReadiness, timing.secondReassertReadiness].enumerated() {
             guard !missing.isEmpty else { break }

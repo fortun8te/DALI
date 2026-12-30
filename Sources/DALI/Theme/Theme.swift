@@ -12,7 +12,6 @@ extension Color {
     }
 
     static let ink = Color(hex: 0x030304)
-    static let surface = Color(hex: 0x141518)
     static let raised = Color(hex: 0x1B1C20)
     static let accentBlue = Color(hex: 0x4C8DFF)
     static let amber = Color(hex: 0xF5A524)
@@ -30,10 +29,6 @@ extension Color {
     static let paper38 = paper.opacity(0.38)
     static let hairline = Color.white.opacity(0.08)
     static let warmWhite = Color(hex: 0xF2EDE3)
-
-    // Legacy aliases (VideoMode.swift)
-    static let paper60 = paper62
-    static let paper35 = paper38
 }
 
 extension NSColor {
@@ -70,16 +65,12 @@ extension Font {
     static let body13 = Font.system(size: 13, weight: .regular)
     static let body13Medium = Font.system(size: 13, weight: .medium)
     static let emphasis = Font.system(size: 15, weight: .semibold)
-    static let section = Font.system(size: 22, weight: .semibold)
     static let readout = Font.system(size: 13, weight: .regular).monospacedDigit()
 
     private static let wordmarkFace = ["Tiempos Headline", "NewYork"].first { NSFont(name: $0, size: 22) != nil }
     static func wordmark(_ size: CGFloat = 22) -> Font {
         wordmarkFace.map { .custom($0, size: size) } ?? .system(size: size, weight: .regular, design: .serif)
     }
-
-    static let bodyBase = body13
-    static let badge = caption
 }
 
 func safeInt(_ x: Double) -> Int {

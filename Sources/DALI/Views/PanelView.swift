@@ -34,7 +34,6 @@ struct PanelView: View {
         .preferredColorScheme(.dark)
         .task {
             await store.refreshSpeakers()
-            await store.loadLibrary()
         }
     }
 
@@ -74,7 +73,7 @@ struct RoomButton: View {
     var body: some View {
         Button {
             if store.isError { store.retryAfterError() }
-            else { store.bigButtonTapped() }
+            else { store.toggleStream() }
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: store.primarySymbol)
@@ -123,7 +122,7 @@ struct PanelFooter: View {
 
     var body: some View {
         HStack(spacing: Space.xs) {
-            if store.mode == .mirror { SourcePicker().layoutPriority(1) }
+            SourcePicker().layoutPriority(1)
             Spacer(minLength: 0)
             if store.videoInSync { DelayLabel().transition(.opacity) }
             if store.hasRoomPlan { ExtrasButton() }
@@ -168,12 +167,12 @@ struct SourcePicker: View {
 
     var body: some View {
         Menu {
-            Button { store.source = .system } label: {
+            Button { store.chooseSource(.system) } label: {
                 if store.source == .system { Label("All audio", systemImage: "checkmark") } else { Text("All audio") }
             }
             Divider()
             ForEach(apps, id: \.pid) { app in
-                Button { store.source = .app(pid: app.pid, name: app.name) } label: {
+                Button { store.chooseSource(.app(pid: app.pid, name: app.name)) } label: {
                     if case .app(let pid, _) = store.source, pid == app.pid { Label(app.name, systemImage: "checkmark") }
                     else { Text(app.name) }
                 }
@@ -378,9 +377,9 @@ extension DALIStore {
 
     var primaryVerb: String {
         switch phase {
-        case .idle: mode == .player ? "Play to room" : "Play everywhere"
+        case .idle: "Play everywhere"
         case .starting: "Cancel"
-        case .streaming: mode == .player ? (isPlaying ? "Pause" : "Resume") : "Stop"
+        case .streaming: "Stop"
         case .error: "Try again"
         }
     }
@@ -389,7 +388,7 @@ extension DALIStore {
         switch phase {
         case .idle: "play.fill"
         case .starting: "xmark"
-        case .streaming: playerMode ? (isPlaying ? "pause.fill" : "play.fill") : "stop.fill"
+        case .streaming: "stop.fill"
         case .error: "arrow.clockwise"
         }
     }
@@ -399,7 +398,6 @@ extension DALIStore {
         case .idle: "Ready"
         case .starting: "Connecting"
         case .live: "Live"
-        case .paused: "Paused"
         case .muted: "Muted"
         case .catchingUp:
             // Only another room is still joining: the pairs already play, so say what is happening.
@@ -411,7 +409,7 @@ extension DALIStore {
             case [.extra]: "\(unreachable[0].shortName) \(unreachable[0].available ? "reconnecting" : "offline")"
             default: "Speakers unavailable"
             }
-        case .error: ptpDegraded && phase == .streaming ? "Sync limited" : "Needs attention"
+        case .error: "Needs attention"
         }
     }
 
@@ -424,7 +422,7 @@ extension DALIStore {
     var statusTone: StatusDot.Tone {
         switch roomChrome {
         case .live, .catchingUp, .starting: .live
-        case .idle, .paused, .muted: .idle
+        case .idle, .muted: .idle
         case .speakerOut, .error: .trouble
         }
     }
@@ -441,7 +439,7 @@ extension DALIStore {
     }
 
     var videoInSync: Bool {
-        phase == .streaming && !playerMode && audibleNowPlaying.contains(where: \.held)
+        phase == .streaming && audibleNowPlaying.contains(where: \.held)
     }
     var hasRoomPlan: Bool { front != nil || back != nil }
     var enabledExtras: [RoomSpeaker] { extras.filter(\.enabled) }

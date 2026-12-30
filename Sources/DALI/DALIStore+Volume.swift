@@ -1,10 +1,4 @@
-import AVFoundation
-import CoreWLAN
 import Foundation
-import Network
-import Observation
-import SwiftUI
-import SystemConfiguration
 
 @MainActor
 extension DALIStore {
@@ -70,9 +64,6 @@ extension DALIStore {
         scheduleVolumePush()
     }
 
-
-
-
     func enforceZeroOffsets(force: Bool = false) {
         var changed = force
         for i in speakers.indices where speakers[i].available
@@ -126,12 +117,9 @@ extension DALIStore {
         lastSentOffset.removeAll(); lastOffsetWriteAt.removeAll()
     }
 
-
     static let cutHoldSec: UInt64 = 4
 
-
     static let cutCooldownSec: TimeInterval = 0.6
-    static let cutCredibilityMarginSec = 1.0
     // A browser cut is only believed after this much continuous digital
     // silence. Word gaps in speech exceed 150 ms routinely; believing the
     // cut during one muted the room mid-sentence (speakers "cutting out").
@@ -142,7 +130,6 @@ extension DALIStore {
         cutExpiry = nil
         applyRoomDelay()
         extensionCut = false
-        silenceCut = false
         audioCut = false
         cutArmedAt = nil
         cutOverridden = false
@@ -157,13 +144,7 @@ extension DALIStore {
             return
         }
         extensionCut = cut
-        setAudioCut(extensionCut || silenceCut, renewTimer: cut)
-    }
-
-    func setSilenceCut(_ cut: Bool) {
-        guard silenceCut != cut else { return }
-        silenceCut = cut
-        setAudioCut(extensionCut || silenceCut, renewTimer: false)
+        setAudioCut(cut, renewTimer: cut)
     }
 
     func setAudioCut(_ cut: Bool, renewTimer: Bool = true) {
@@ -183,9 +164,9 @@ extension DALIStore {
             audioCut = cut
             if !cut { lastCutReleasedAt = Date() }
             cutArmedAt = cut ? Date() : nil
-            cutOverridden = cut && extensionCut && !silenceCut
+            cutOverridden = cut && extensionCut
             cutDisbeliefLogged = false
-            dlog("audio \(cut ? "CUT" : "restored") (browser=\(extensionCut) silence=\(silenceCut))\(cutOverridden ? " — waiting for the tap to agree" : "")")
+            dlog("audio \(cut ? "CUT" : "restored")\(cutOverridden ? " — waiting for the tap to agree" : "")")
         }
         applyCutMute()
     }
@@ -232,7 +213,7 @@ extension DALIStore {
         }, ceiling: volumeLimit, systemMaster: roomMaster, muted: roomMutedByCut && !isTestSoundPlaying)
     }
 
-    var roomMaster: Double? { !playerMode && source == .system ? systemVolume : nil }
+    var roomMaster: Double? { source == .system ? systemVolume : nil }
 
     func effectiveGain(_ speaker: RoomSpeaker) -> Double {
         RoomVolumePolicy.effectiveGain(
@@ -251,7 +232,6 @@ extension DALIStore {
         captureMasterGain = gain
         if backendEnabled { capture.setMasterGain(gain) }
     }
-
 
     func updateVolumeIntent(force: Set<String> = []) {
         applyMasterGain()
@@ -326,17 +306,6 @@ extension DALIStore {
         }
     }
 
-    func reportEngineWrites() {
-        let now = Date()
-        guard now.timeIntervalSince(lastWriteReportAt) >= 60 else { return }
-        let total = api.totalWrites
-        let count = total - lastWriteReportTotal
-        engineWritesPerMin = Double(count) / max(now.timeIntervalSince(lastWriteReportAt) / 60, 0.001)
-        lastWriteReportTotal = total; lastWriteReportAt = now
-    }
-
-
-
     @discardableResult
     func acknowledgeCaptureRecovery(within seconds: Double) -> Bool {
         guard capture.publicationProgress.isRecent(within: seconds) else { return false }
@@ -405,7 +374,7 @@ extension DALIStore {
         if fails >= 1, sp.kind == .extra, !readyOutputIDs.contains(sp.id) {
             do { try await api.setSelected(outputID: sp.id, selected: true) } catch {
                 guard stillWanted() else { return }
-                if let refusal = error as? BeamAPIError, refusal.what.hasSuffix("-> 400"),
+                if (error as? BeamAPIError)?.isSpeakerRefusal == true,
                    let i = speakers.firstIndex(where: { $0.id == sp.id }) {
                     dlog("\(sp.name) refused the connection; switched off")
                     refusedRooms.insert(sp.name)
@@ -450,8 +419,6 @@ extension DALIStore {
         }
         dlog("\(sp.name) rejoin succeeded")
         speakerRecoveryInFlight.remove(sp.id)
-        guard let latest = speakers.first(where: { $0.id == sp.id }) else { return }
-        _ = latest
         scheduleVolumePush()
     }
 
@@ -504,7 +471,6 @@ extension DALIStore {
         }
     }
 
-
     /// Flush the last slider position once. The receiver coordinator still
     /// serializes and spaces writes, including the final one.
     func finishVolumeEdit() {
@@ -534,7 +500,6 @@ extension DALIStore {
         }
     }
 
-
     func resumePlaybackOnce(reason: String) async {
         guard !resumeInFlight else {
             dlog("resume (\(reason)) skipped: one already in flight")
@@ -548,10 +513,7 @@ extension DALIStore {
 
     func resumePlayback() async {
         let generation = streamGeneration
-        let command = playerCommandGeneration
-        func current() -> Bool {
-            streamIsCurrent(generation) && (!playerMode || (isPlaying && command == playerCommandGeneration))
-        }
+        func current() -> Bool { streamIsCurrent(generation) }
         guard current() else { return }
         let ids = sessionSpeakers().map(\.id)
         guard !ids.isEmpty else { return }
@@ -572,28 +534,24 @@ extension DALIStore {
         guard current() else { return }
         try? await api.setOutputs(ids: ids)
         guard current() else { return }
-        if playerMode {
-            try? await api.play()
-        } else {
-            var uri = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil
-            if uri == nil {
-                guard current() else { return }
-                try? await api.rescan()
-                for _ in 0..<6 {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    guard current() else { return }
-                    if let u = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil { uri = u; break }
-                }
-            }
+        var uri = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil
+        if uri == nil {
             guard current() else { return }
-            if let uri {
-                let dropped = capture.discardQueuedAudio()
-                if dropped > 0 {
-                    dlog(String(format: "dropped %.2fs of stale queued audio before replaying the pipe",
-                                Double(dropped) / LatencyBacklogMonitor.bytesPerSecond))
-                }
-                try? await api.playPipe(uri: uri)
+            try? await api.rescan()
+            for _ in 0..<6 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard current() else { return }
+                if let u = (try? await api.pipeTrackURI(named: "beam.pipe")) ?? nil { uri = u; break }
             }
+        }
+        guard current() else { return }
+        if let uri {
+            let dropped = capture.discardQueuedAudio()
+            if dropped > 0 {
+                dlog(String(format: "dropped %.2fs of stale queued audio before replaying the pipe",
+                            Double(dropped) / LatencyBacklogMonitor.bytesPerSecond))
+            }
+            try? await api.playPipe(uri: uri)
         }
         guard current() else { return }
         for id in ids {
@@ -666,7 +624,7 @@ extension DALIStore {
 
     func abortWithError(_ message: String, event: String) {
         dlog("giving up: \(message)")
-        if playerMode { stopPlayback() } else { stopStream() }
+        stopStream()
         phase = .error(message)
     }
 
