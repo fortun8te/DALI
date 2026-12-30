@@ -257,4 +257,3 @@ extension DALIStore {
         if let error = videoMode.lastError { dlog("video mode: \(error)") }
     }
 }
-
