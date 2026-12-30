@@ -746,6 +746,69 @@ struct AppControllerRegression {
                        "the balance trim is the only setting this feature writes")
         }
 
+        // The engine often answers before it has found the speakers. The window must
+        // correct itself while idle, without anyone pressing Play.
+        do {
+            let lateSuite = "DALI.AppControllerTest.late.\(UUID().uuidString)"
+            let lateDefaults = UserDefaults(suiteName: lateSuite)!
+            defer { lateDefaults.removePersistentDomain(forName: lateSuite) }
+            for version in ["v2", "v3", "v4", "v5", "v8", "v9", "v10", "volumeLimit20"] {
+                lateDefaults.set(true, forKey: "dali.migrated.\(version)")
+            }
+            for (key, value) in ["dali.frontName": "Front fixture", "dali.backName": "Back fixture"] {
+                lateDefaults.set(value, forKey: key)
+            }
+            for name in ["Front fixture", "Back fixture"] {
+                lateDefaults.set(50.0, forKey: "dali.vol.\(name)")
+                lateDefaults.set(true, forKey: "dali.on.\(name)")
+            }
+            func found(_ side: String) -> Output {
+                Output(id: side.lowercased(), name: "\(side) fixture", type: "AirPlay 2",
+                       selected: false, connected: false, streaming: false, volume: 8)
+            }
+            /// Launches with `first` listed; look number n after that sees `answer(n)`.
+            func launch(_ first: [Output], _ answer: (Int) -> [Output],
+                        duringPause: (DALIStore) -> Void = { _ in }) async -> (store: DALIStore, looks: Int) {
+                let store = DALIStore(defaults: lateDefaults, backendEnabled: false)
+                store.applyDiscoveredSpeakers(first)
+                var looks = 0
+                await store.waitForChosenSpeakers(refresh: {
+                    looks += 1
+                    store.applyDiscoveredSpeakers(answer(looks))
+                }, pause: { duringPause(store) })
+                return (store, looks)
+            }
+            func shown(_ store: DALIStore) -> [String] { store.speakers.filter(\.available).map(\.name) }
+            let both = [found("Front"), found("Back")]
+
+            let unseen = DALIStore(defaults: lateDefaults, backendEnabled: false)
+            unseen.applyDiscoveredSpeakers([])
+            try expect(unseen.speakers.count == 2 && shown(unseen).isEmpty,
+                       "an engine without speakers yet shows both chosen speakers as unavailable")
+
+            var run = await launch([]) { $0 < 3 ? [] : both }
+            try expect(shown(run.store) == ["Front fixture", "Back fixture"] && !run.store.phase.isOn,
+                       "speakers found late become available without pressing Play")
+            try expect(run.looks == 3, "looking stops once both speakers are there")
+
+            run = await launch([]) { $0 == 1 ? [both[0]] : both }
+            try expect(run.looks == 2 && shown(run.store).count == 2, "one speaker does not end the search for the other")
+
+            run = await launch(both) { _ in both }
+            try expect(run.looks == 0, "speakers listed at once need no second look")
+
+            run = await launch([]) { _ in [] }
+            try expect(run.looks == 24 && shown(run.store).isEmpty, "a speaker that is really off stays unavailable and the search ends")
+
+            run = await launch([], { _ in both }, duringPause: { $0.phase = .starting })
+            try expect(run.looks == 0, "pressing Play takes over the search")
+            run.store.phase = .idle
+
+            lateDefaults.set(false, forKey: "dali.on.Back fixture")
+            run = await launch([both[0]]) { _ in both }
+            try expect(run.looks == 0, "a speaker that is switched off is not waited for")
+        }
+
         // Grey-screen regression: a start that never reaches streaming must not
         // leave the room on "Connecting…" forever. The store bounds the
         // starting phase and surfaces a retryable error when it expires.

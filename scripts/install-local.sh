@@ -1,10 +1,11 @@
 #!/bin/bash
 # Build DALI, sign it with the certificate its permissions belong to, and swap it into /Applications.
 # Never while music plays. The app it replaces is kept in ~/Projects/_backups.
+# With --built it installs the archive build-release.sh already made, so DALI is only closed for the swap.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(app-identity dali-playing)" = quiet ] || { echo 'DALI is playing. Install when the music has stopped.' >&2; exit 1; }
-./scripts/build-release.sh
+[ "${1:-}" = --built ] || ./scripts/build-release.sh
 work=$(mktemp -d /private/tmp/dali-install.XXXXXX); trap 'rm -rf "$work"' EXIT
 ditto -x -k "${DALI_RELEASE_DIR:-build/distribution}/DALI-${DALI_ARCH:-arm64}.zip" "$work"
 codesign --verify --deep --strict \

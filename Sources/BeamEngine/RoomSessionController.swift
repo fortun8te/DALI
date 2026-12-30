@@ -112,7 +112,7 @@ public final class RoomSessionController {
     }
 
     public struct Timing: Sendable {
-        public var readinessPoll: TimeInterval = 0.25
+        public var readinessPoll: TimeInterval = 0.1
         public var initialReadiness: TimeInterval = 6
         public var explicitFailureGrace: TimeInterval = 1.5
         public var resetReadiness: TimeInterval = 8
@@ -121,7 +121,10 @@ public final class RoomSessionController {
         public var reassertBackoff: TimeInterval = 2
         public var hardRejoinBackoff: TimeInterval = 1.5
         public var hardRejoinReadiness: TimeInterval = 10
-        public var playbackPoll: TimeInterval = 0.5
+        public var playbackPoll: TimeInterval = 0.1
+        public var autostartPlayback: TimeInterval = 4
+        public var manualPlayback: TimeInterval = 3
+        public var pipeTrackPoll: TimeInterval = 0.5
         public init() {}
     }
 
@@ -223,21 +226,22 @@ public final class RoomSessionController {
     }
 
     private func ensurePlaying(_ dependencies: Dependencies, context: Context) async throws {
-        if try await waitForPlayback(dependencies, context: context, attempts: 8) { return }
+        if try await waitForPlayback(dependencies, context: context, timeout: timing.autostartPlayback) { return }
         try? await dependencies.rescan(); try context.check()
         var uri: String?
         for _ in 0..<6 {
             try context.check()
             uri = try? await dependencies.pipeTrackURI(); try context.check()
             if uri != nil { break }
-            try await sleep(timing.playbackPoll); try context.check()
+            try await sleep(timing.pipeTrackPoll); try context.check()
         }
         if let uri { try? await dependencies.playPipe(uri); try context.check() }
-        guard try await waitForPlayback(dependencies, context: context, attempts: 6) else { throw Failure.notPlaying }
+        guard try await waitForPlayback(dependencies, context: context, timeout: timing.manualPlayback) else { throw Failure.notPlaying }
     }
 
-    private func waitForPlayback(_ dependencies: Dependencies, context: Context, attempts: Int) async throws -> Bool {
-        for _ in 0..<attempts {
+    private func waitForPlayback(_ dependencies: Dependencies, context: Context, timeout: TimeInterval) async throws -> Bool {
+        let deadline = now() + timeout
+        while now() < deadline {
             try context.check()
             if (try? await dependencies.isPlaying()) ?? false { try context.check(); return true }
             try context.check()

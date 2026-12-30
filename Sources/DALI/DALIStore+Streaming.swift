@@ -290,12 +290,14 @@ extension DALIStore {
 
     // MARK: the big switch
 
+    /// The speakers need a moment to let go of the last session. A new engine only needs to be up:
+    /// `prepare` already waits until it has found the speakers.
     func settleAfterTeardown(gen: Int) async {
-        let minSettle = 2.5, maxWait = 6.0
+        let minSettle = 2.5, minEngineAge = 1.5, maxWait = 6.0
         let sinceTeardown = Date().timeIntervalSince(lastTeardownAt)
         let sinceEngine = Date().timeIntervalSince(lastEngineStartAt)
         let floor = max(sinceTeardown < 30 ? minSettle - sinceTeardown : 0,
-                        sinceEngine < 30 ? 3.0 - sinceEngine : 0)
+                        sinceEngine < 30 ? minEngineAge - sinceEngine : 0)
         if floor > 0 { try? await Task.sleep(nanoseconds: UInt64(floor * 1_000_000_000)) }
         guard sinceTeardown < 30 else { return }
         let names = Set(sessionSpeakers().map(\.name))
@@ -370,9 +372,9 @@ extension DALIStore {
                 await self.refreshSpeakers()
                 try context.check()
                 if Date().timeIntervalSince(self.lastEngineStartAt) < 30 {
-                    for _ in 0..<8 {
+                    for _ in 0..<24 {
                         guard self.speakers.contains(where: { $0.enabled && !$0.available }) else { break }
-                        try await Task.sleep(for: .milliseconds(750))
+                        try await Task.sleep(for: .milliseconds(250))
                         try context.check()
                         await self.refreshSpeakers()
                         try context.check()

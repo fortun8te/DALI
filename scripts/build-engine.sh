@@ -9,14 +9,16 @@ ENGINE_DEPS="$ROOT/build/engine-deps"
 # The app runs on macOS 15, so its engine has to as well. Homebrew libraries keep the
 # minimum they were built for; build-release.sh checks the finished set.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
-# pipe2() is new in the macOS 27 SDK. Configure would find it and the engine would then
-# fail to start on anything older (issue #7). OwnTone has its own fallback.
+# pipe2() and fdclosedir() are new in macOS 26.4 and 27. Configure would find them in the
+# SDK and the engine would then fail to start on anything older (issue #7). OwnTone and
+# libinotify have their own fallbacks. CFLAGS below turns any other such call into an error.
 export ac_cv_func_pipe2=no
+export ac_cv_func_fdclosedir=no
 export PATH="$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/opt/flex/bin:$PATH"
 export ACLOCAL_PATH="$BREW_PREFIX/share/gettext/m4${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
 # Setting CFLAGS replaces configure's own "-g -O2", so optimisation must be named
 # here. Without it the whole engine shipped unoptimised (found 21 Dec 2026).
-export CFLAGS="-g -O2 -I$BREW_PREFIX/include -I$BREW_PREFIX/opt/sqlite/include -I$ENGINE_DEPS/include"
+export CFLAGS="-g -O2 -Werror=unguarded-availability-new -I$BREW_PREFIX/include -I$BREW_PREFIX/opt/sqlite/include -I$ENGINE_DEPS/include"
 export LDFLAGS="-L$BREW_PREFIX/lib -L$BREW_PREFIX/opt/sqlite/lib -L$ENGINE_DEPS/lib"
 export PKG_CONFIG_PATH="$ENGINE_DEPS/lib/pkgconfig:$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/opt/openssl@3/lib/pkgconfig:$BREW_PREFIX/opt/sqlite/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 # Prefer Homebrew tools if installed; macOS also ships working flex/bison.
