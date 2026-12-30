@@ -110,7 +110,7 @@ private struct LaunchAtLogin: View {
 
     var body: some View {
         SettingLine(title: "Launch at login", detail: loginMessage) {
-            GlassSwitch(title: "Launch at login", isOn: Binding(get: { isOn }, set: changeLoginItem))
+            GlassSwitch(title: "Launch at login", isOn: Binding(get: { isOn }, set: { changeLoginItem($0) }))
         }
         .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
