@@ -6,12 +6,10 @@
 #
 # Pass the binary explicitly when you have just rebuilt the engine:
 #   ./scripts/vendor-owntone.sh third_party/owntone/src/owntone
-# The default ($HOME/.local/beam/sbin/owntone) is whatever `make install` last
-# left there and is routinely months stale — build-sign-install.sh asserts the
-# DALI patch marker afterwards for exactly that reason.
+# build-engine.sh does this for you.
 set -euo pipefail
 
-SRC_BIN="${1:-$HOME/.local/beam/sbin/owntone}"
+SRC_BIN="${1:?Pass the engine binary to vendor, or run scripts/build-engine.sh}"
 SRC_SQLITE_EXT="${2:-}"
 SRC_WEBROOT="${3:-}"
 OUT="$(cd "$(dirname "$0")/.." && pwd)/vendor/owntone"
@@ -20,7 +18,7 @@ OUT="$(cd "$(dirname "$0")/.." && pwd)/vendor/owntone"
 # any failure mid-run (a dep whose recorded path no longer exists — libinotify
 # moved out of /usr/local/lib and killed a run) left vendor/owntone half-built:
 # right binary, missing libs, no path rewriting, and `set -e` exiting before any
-# of it was reported. build-sign-install.sh would then bundle that. Build into a
+# of it was reported. build-release.sh would then bundle that. Build into a
 # temp tree and only replace the real one once everything below has succeeded.
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/vendor-owntone.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -66,7 +64,6 @@ chmod u+w "$LIBDIR/owntone-sqlext.so"
 SEARCH_DIRS=(
   "$(dirname "$SRC_BIN")/lib"
   "$(dirname "$SRC_SQLITE_EXT")"
-  "$HOME/.local/beamdeps/lib"
   "$(cd "$(dirname "$0")/.." && pwd)/build/engine-deps/lib"
   "$(brew --prefix)/lib"
   /opt/homebrew/lib

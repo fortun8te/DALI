@@ -182,7 +182,7 @@ index 3645f55..8a7c255 100644
    modules_deinit();
  
 diff --git a/src/httpd_jsonapi.c b/src/httpd_jsonapi.c
-index 619dfee..6a744db 100644
+index 619dfee..a7417f0 100644
 --- a/src/httpd_jsonapi.c
 +++ b/src/httpd_jsonapi.c
 @@ -1629,11 +1629,15 @@ speaker_to_json(struct player_speaker_info *spk)
@@ -201,13 +201,20 @@ index 619dfee..6a744db 100644
    json_object_object_add(output, "format", json_object_new_string(media_format_to_string(spk->format)));
    json_object_object_add(output, "supported_formats", supported_formats);
  
-@@ -1750,6 +1754,21 @@ jsonapi_reply_outputs_put_byid(struct httpd_request *hreq)
+@@ -1750,6 +1754,28 @@ jsonapi_reply_outputs_put_byid(struct httpd_request *hreq)
  	goto error;
      }
  
 +  if (jparse_contains_key(request, "rear_direct", json_type_boolean))
 +    {
 +      ret = player_rear_direct_set(jparse_bool_from_obj(request, "rear_direct"));
++      if (ret < 0)
++	goto error;
++    }
++
++  if (jparse_contains_key(request, "test_circle", json_type_boolean))
++    {
++      ret = player_test_circle_set(jparse_bool_from_obj(request, "test_circle"));
 +      if (ret < 0)
 +	goto error;
 +    }
@@ -446,18 +453,19 @@ index 83a0300..eb01c50 100644
    .deinit = deinit,
  };
 diff --git a/src/outputs.c b/src/outputs.c
-index ffa2cb1..199e834 100644
+index ffa2cb1..173c38e 100644
 --- a/src/outputs.c
 +++ b/src/outputs.c
-@@ -118,6 +118,7 @@ static int outputs_master_volume;
+@@ -118,6 +118,8 @@ static int outputs_master_volume;
  static uint64_t outputs_buffer_duration_ms;
  
  static bool outputs_exclusive_mode;
 +bool outputs_rear_direct;
++bool outputs_test_circle;
  
  static struct outputs_callback_register outputs_cb_register[OUTPUTS_MAX_CALLBACKS];
  static struct event *outputs_deferredev;
-@@ -125,6 +126,57 @@ static struct timeval outputs_stop_timeout = { OUTPUTS_STOP_TIMEOUT, 0 };
+@@ -125,6 +127,57 @@ static struct timeval outputs_stop_timeout = { OUTPUTS_STOP_TIMEOUT, 0 };
  
  // Last element is a zero terminator
  static struct output_quality_subscription output_quality_subscriptions[OUTPUTS_MAX_QUALITY_SUBSCRIPTIONS + 1];
@@ -515,7 +523,7 @@ index ffa2cb1..199e834 100644
  static bool outputs_got_new_subscription;
  
  
-@@ -779,6 +831,7 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+@@ -779,6 +832,7 @@ outputs_device_add(struct output_device *add, bool new_deselect)
    struct output_device *device;
    char *keep_name;
    int keep_offset_ms;
@@ -523,7 +531,7 @@ index ffa2cb1..199e834 100644
    int ret;
  
    for (device = outputs_device_list; device; device = device->next)
-@@ -811,6 +864,7 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+@@ -811,6 +865,7 @@ outputs_device_add(struct output_device *add, bool new_deselect)
  
        keep_name = strdup(device->name);
        keep_offset_ms = device->offset_ms; // For legacy local audio and Chromecast where offset could come from config file
@@ -531,7 +539,7 @@ index ffa2cb1..199e834 100644
  
        ret = db_speaker_get(device, device->id);
        if (ret < 0)
-@@ -825,6 +879,11 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+@@ -825,6 +880,11 @@ outputs_device_add(struct output_device *add, bool new_deselect)
        if (keep_offset_ms != 0)
  	device->offset_ms = keep_offset_ms;
  
@@ -543,7 +551,7 @@ index ffa2cb1..199e834 100644
        if (new_deselect)
  	device->selected = 0;
  
-@@ -900,6 +959,8 @@ outputs_device_remove(struct output_device *remove)
+@@ -900,6 +960,8 @@ outputs_device_remove(struct output_device *remove)
    if (!device)
      return;
  
@@ -552,7 +560,7 @@ index ffa2cb1..199e834 100644
    // Save device volume
    ret = db_speaker_save(remove);
    if (ret < 0)
-@@ -1035,6 +1096,7 @@ outputs_device_volume_set(struct output_device *device, output_status_cb cb)
+@@ -1035,6 +1097,7 @@ outputs_device_volume_set(struct output_device *device, output_status_cb cb)
    if (!device->session)
      return 0; // Device isn't active
  
@@ -561,7 +569,7 @@ index ffa2cb1..199e834 100644
  
    return ret; // We don't change device state just because of a failed volume change
 diff --git a/src/outputs.h b/src/outputs.h
-index e8474c9..fcd37c4 100644
+index e8474c9..6ee6e38 100644
 --- a/src/outputs.h
 +++ b/src/outputs.h
 @@ -125,6 +125,8 @@ struct output_device
@@ -582,18 +590,20 @@ index e8474c9..fcd37c4 100644
  
    // Address
    char *v4_address;
-@@ -194,6 +198,9 @@ struct output_buffer
+@@ -194,6 +198,11 @@ struct output_buffer
    struct output_data data[OUTPUTS_MAX_QUALITY_SUBSCRIPTIONS + 2];
  };
  
 +// DALI: while true, rear streams play the input straight through (Surround off, speaker test).
 +extern bool outputs_rear_direct;
++// DALI: while true, the front and back pairs move the input round the room (speaker test).
++extern bool outputs_test_circle;
 +
  struct output_definition
  {
    // Name of the output
 diff --git a/src/outputs/airplay.c b/src/outputs/airplay.c
-index 4290b75..495b91a 100644
+index 4290b75..cec7359 100644
 --- a/src/outputs/airplay.c
 +++ b/src/outputs/airplay.c
 @@ -24,6 +24,7 @@
@@ -647,7 +657,7 @@ index 4290b75..495b91a 100644
  
  #define AIRPLAY_MD_DELAY_STARTUP      15360
  #define AIRPLAY_MD_DELAY_SWITCH       (AIRPLAY_MD_DELAY_STARTUP * 2)
-@@ -208,11 +241,91 @@ struct airplay_extra
+@@ -208,11 +241,103 @@ struct airplay_extra
    bool use_ptp;
  };
  
@@ -724,6 +734,17 @@ index 4290b75..495b91a 100644
 +  float rear_peak_release;
 +};
 +
++// DALI: the speaker test that goes round the room
++#define CIRCLE_SECONDS 6
++// The app asks for two rounds. Past this the circle ends itself, in case the app is gone.
++#define CIRCLE_ROUNDS_MAX 3
++
++struct circle_state
++{
++  uint64_t frame;
++  float blend;
++};
++
  struct airplay_master_session
  {
    struct evbuffer *input_buffer;
@@ -732,6 +753,7 @@ index 4290b75..495b91a 100644
 +  // DALI: which channel mix this timeline sends (see channel_mix_apply())
 +  int channel_mix;
 +  struct rear_state rear;
++  struct circle_state circle;
 +  uint64_t mix_frames;
 +  double mix_in[2];
 +  double mix_out[2];
@@ -739,7 +761,7 @@ index 4290b75..495b91a 100644
    // ALAC encoder and buffer for encoded data
    struct encode_ctx *encode_ctx;
    struct evbuffer *encoded_buffer;
-@@ -257,6 +370,7 @@ struct airplay_session
+@@ -257,6 +382,7 @@ struct airplay_session
    bool supports_encryption;
  
    struct event *deferredev;
@@ -747,7 +769,7 @@ index 4290b75..495b91a 100644
  
    int reqs_in_flight;
    int cseq;
-@@ -283,6 +397,33 @@ struct airplay_session
+@@ -283,6 +409,33 @@ struct airplay_session
    // amplifier or DSP delays)
    int offset_samples;
  
@@ -781,7 +803,7 @@ index 4290b75..495b91a 100644
    char *local_v4_address;
    char *local_v6_address;
    char local_mac_address[18];
-@@ -492,6 +633,9 @@ sequence_start(enum airplay_seq_type seq_type, struct airplay_session *session,
+@@ -492,6 +645,9 @@ sequence_start(enum airplay_seq_type seq_type, struct airplay_session *session,
  static void
  sequence_continue(struct airplay_seq_ctx *seq_ctx);
  
@@ -791,7 +813,7 @@ index 4290b75..495b91a 100644
  
  /* ------------------------------- MISC HELPERS ----------------------------- */
  
-@@ -1136,7 +1280,17 @@ master_session_cleanup(struct airplay_master_session *ams)
+@@ -1136,7 +1292,17 @@ master_session_cleanup(struct airplay_master_session *ams)
  	; /* EMPTY */
  
        if (!s)
@@ -810,7 +832,7 @@ index 4290b75..495b91a 100644
        else
  	s->next = ams->next;
      }
-@@ -1144,8 +1298,492 @@ master_session_cleanup(struct airplay_master_session *ams)
+@@ -1144,8 +1310,534 @@ master_session_cleanup(struct airplay_master_session *ams)
    master_session_free(ams);
  }
  
@@ -1238,6 +1260,47 @@ index 4290b75..495b91a 100644
 +    }
 +}
 +
++// Moves the sound clockwise round the four speakers, starting ahead. The four gains
++// follow every sample and their power always adds up to one, so it neither steps nor
++// swells. The opposite speakers are silent at each side.
++static void
++circle_apply(uint8_t *buf, size_t size, int channels, int bits_per_sample, int sample_rate, int mode, struct circle_state *state, bool on)
++{
++  float blend_step;
++  size_t i;
++
++  if ((mode != 1 && mode != 2) || channels != 2 || bits_per_sample != 16 || sample_rate <= 0)
++    return;
++
++  if (!on && state->blend <= 0.0f)
++    state->frame = 0;
++  if (state->frame >= (uint64_t)sample_rate * CIRCLE_SECONDS * CIRCLE_ROUNDS_MAX)
++    on = false;
++  if (!on && state->blend <= 0.0f)
++    return;
++
++  blend_step = 1.0f / (0.05f * (float)sample_rate);
++  for (i = 0; i + 3 < size; i += 4)
++    {
++      double turn = (double)(state->frame++ % ((uint64_t)sample_rate * CIRCLE_SECONDS)) / ((double)sample_rate * CIRCLE_SECONDS);
++      float angle = (float)(2.0 * M_PI * turn);
++      float depth = (float)M_PI_4 * (1.0f - cosf(angle));
++      float side = (float)M_PI_4 * (1.0f + sinf(angle));
++      float pair = (mode == 2) ? cosf(depth) : sinf(depth);
++      int left = (int16_t)(buf[i] | (buf[i + 1] << 8));
++      int right = (int16_t)(buf[i + 2] | (buf[i + 3] << 8));
++
++      state->blend = fmaxf(0.0f, fminf(1.0f, state->blend + (on ? blend_step : -blend_step)));
++      left = surround_pcm16((float)left * (1.0f + state->blend * (pair * cosf(side) - 1.0f)));
++      right = surround_pcm16((float)right * (1.0f + state->blend * (pair * sinf(side) - 1.0f)));
++
++      buf[i] = (uint8_t)((uint16_t)(int16_t)left & 0xff);
++      buf[i + 1] = (uint8_t)((uint16_t)(int16_t)left >> 8);
++      buf[i + 2] = (uint8_t)((uint16_t)(int16_t)right & 0xff);
++      buf[i + 3] = (uint8_t)((uint16_t)(int16_t)right >> 8);
++    }
++}
++
 +static void
 +channel_levels_add(double sums[2], const uint8_t *buf, size_t size, int channels, int bits_per_sample)
 +{
@@ -1281,6 +1344,7 @@ index 4290b75..495b91a 100644
 +
 +  channel_levels_add(ams->mix_in, ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample);
 +  channel_mix_apply(ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample, ams->channel_mix, &ams->rear, outputs_rear_direct);
++  circle_apply(ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample, ams->quality.sample_rate, ams->channel_mix, &ams->circle, outputs_test_circle);
 +  channel_levels_add(ams->mix_out, ams->rawbuf, ams->rawbuf_size, ams->quality.channels, ams->quality.bits_per_sample);
 +  ams->mix_frames += ams->samples_per_packet;
 +
@@ -1304,7 +1368,7 @@ index 4290b75..495b91a 100644
  {
    struct airplay_master_session *ams;
    uint64_t buffer_duration_ms;
-@@ -1156,7 +1794,8 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+@@ -1156,7 +1848,8 @@ master_session_make(struct media_quality *quality, bool use_ptp)
    // First check if we already have a suitable session
    for (ams = airplay_master_sessions; ams; ams = ams->next)
      {
@@ -1314,7 +1378,7 @@ index 4290b75..495b91a 100644
  	return ams;
      }
  
-@@ -1202,9 +1841,24 @@ master_session_make(struct media_quality *quality, bool use_ptp)
+@@ -1202,9 +1895,24 @@ master_session_make(struct media_quality *quality, bool use_ptp)
  
    ams->quality = *quality;
    ams->use_ptp = use_ptp;
@@ -1340,7 +1404,7 @@ index 4290b75..495b91a 100644
  
    CHECK_NULL(L_AIRPLAY, ams->rawbuf = malloc(ams->rawbuf_size));
    CHECK_NULL(L_AIRPLAY, ams->input_buffer = evbuffer_new());
-@@ -1273,7 +1927,32 @@ session_cleanup(struct airplay_session *session)
+@@ -1273,7 +1981,32 @@ session_cleanup(struct airplay_session *session)
  	; /* EMPTY */
  
        if (!s)
@@ -1374,7 +1438,7 @@ index 4290b75..495b91a 100644
        else
  	s->next = session->next;
      }
-@@ -1295,11 +1974,37 @@ session_failure(struct airplay_session *session)
+@@ -1295,11 +2028,37 @@ session_failure(struct airplay_session *session)
    session_cleanup(session);
  }
  
@@ -1412,7 +1476,7 @@ index 4290b75..495b91a 100644
    DPRINTF(E_DBG, L_AIRPLAY, "Cleaning up failed session (deferred) on device '%s'\n", session->devname);
    session_failure(session);
  }
-@@ -1309,6 +2014,7 @@ deferred_session_failure(struct airplay_session *session)
+@@ -1309,6 +2068,7 @@ deferred_session_failure(struct airplay_session *session)
  {
    struct timeval tv;
  
@@ -1420,7 +1484,7 @@ index 4290b75..495b91a 100644
    if (session->state != AIRPLAY_STATE_AUTH)
      session->state = AIRPLAY_STATE_FAILED;
  
-@@ -1316,6 +2022,23 @@ deferred_session_failure(struct airplay_session *session)
+@@ -1316,6 +2076,23 @@ deferred_session_failure(struct airplay_session *session)
    evtimer_add(session->deferredev, &tv);
  }
  
@@ -1444,7 +1508,7 @@ index 4290b75..495b91a 100644
  static void
  rtsp_close_cb(struct evrtsp_connection *evcon, void *arg)
  {
-@@ -1624,7 +2347,7 @@ session_make(struct output_device *device, int callback_id)
+@@ -1624,7 +2401,7 @@ session_make(struct output_device *device, int callback_id)
  	goto error;
      }
  
@@ -1453,7 +1517,7 @@ index 4290b75..495b91a 100644
    if (!session->master_session)
      {
        DPRINTF(E_LOG, L_AIRPLAY, "Could not attach a master session for device '%s'\n", device->name);
-@@ -1752,6 +2475,12 @@ airplay_metadata_keep_alive_send(struct airplay_session *session)
+@@ -1752,6 +2529,12 @@ airplay_metadata_keep_alive_send(struct airplay_session *session)
    sequence_start(AIRPLAY_SEQ_FEEDBACK, session, NULL, "keep_alive");
  }
  
@@ -1466,7 +1530,7 @@ index 4290b75..495b91a 100644
  static void
  airplay_metadata_send(struct output_metadata *metadata)
  {
-@@ -1810,10 +2539,10 @@ airplay_volume_from_pct(int volume, const char *name)
+@@ -1810,10 +2593,10 @@ airplay_volume_from_pct(int volume, const char *name)
    max_volume = volume_max_get(name);
  
    /* RAOP volume
@@ -1480,7 +1544,7 @@ index 4290b75..495b91a 100644
      airplay_volume = -30.0 + ((float)max_volume * (float)volume * 30.0) / (100.0 * AIRPLAY_CONFIG_MAX_VOLUME);
    else
      airplay_volume = -144.0;
-@@ -1824,50 +2553,30 @@ airplay_volume_from_pct(int volume, const char *name)
+@@ -1824,50 +2607,30 @@ airplay_volume_from_pct(int volume, const char *name)
  static int
  airplay_volume_to_pct(struct output_device *device, const char *volstr)
  {
@@ -1491,14 +1555,14 @@ index 4290b75..495b91a 100644
 -  int max_volume;
 -
 -  airplay_volume = atof(volstr);
--
++  int max_volume = volume_max_get(device->name);
+ 
 -  if ((airplay_volume == 0.0 && volstr[0] != '0') || airplay_volume > 0.0)
 -    {
 -      DPRINTF(E_LOG, L_AIRPLAY, "AirPlay device volume is invalid: '%s'\n", volstr);
 -      return -1;
 -    }
-+  int max_volume = volume_max_get(device->name);
- 
+-
 -  if (airplay_volume <= -30.0)
 -    {
 -      return 0; // -144.0 is muted
@@ -1550,7 +1614,7 @@ index 4290b75..495b91a 100644
  }
  
  /* Volume in [0 - 100] */
-@@ -1957,6 +2666,7 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1957,6 +2720,7 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
    size_t buf_len;
    ssize_t sent;
    int ret;
@@ -1558,7 +1622,7 @@ index 4290b75..495b91a 100644
  
    if (!session)
      return -1;
-@@ -1968,6 +2678,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1968,6 +2732,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
  	return -1;
  
        sent = send(session->server_fd, buf, buf_len, 0);
@@ -1567,7 +1631,7 @@ index 4290b75..495b91a 100644
        free(buf);
      }
    else
-@@ -1975,11 +2687,42 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1975,11 +2741,42 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
        buf = pkt->data;
        buf_len = pkt->data_len;
        sent = send(session->server_fd, buf, buf_len, 0);
@@ -1611,7 +1675,7 @@ index 4290b75..495b91a 100644
  
        // Can't free it right away, it would make the ->next in the calling
        // master_session and session loops invalid
-@@ -1988,10 +2731,46 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -1988,10 +2785,46 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
      }
    else if (sent != buf_len)
      {
@@ -1658,7 +1722,7 @@ index 4290b75..495b91a 100644
  /*
    DPRINTF(E_DBG, L_AIRPLAY, "RTP PACKET seqnum %u, rtptime %u, payload 0x%x, pktbuf_s %zu\n",
      session->master_session->rtp_session->seqnum,
-@@ -2038,43 +2817,142 @@ control_packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+@@ -2038,43 +2871,142 @@ control_packet_send(struct airplay_session *session, struct rtp_packet *pkt)
  static void
  packets_resend(struct airplay_session *session, uint16_t seqnum, int len)
  {
@@ -1686,8 +1750,7 @@ index 4290b75..495b91a 100644
 +    return;
 +  if (len > AIRPLAY_RESEND_MAX_LEN)
 +    len = AIRPLAY_RESEND_MAX_LEN;
- 
--  rtp_session = session->master_session->rtp_session;
++
 +  clock_gettime(CLOCK_MONOTONIC, &now);
 +
 +  // Refill retransmit token bucket.
@@ -1708,7 +1771,8 @@ index 4290b75..495b91a 100644
 +	  session->resend_tokens_ts = now;
 +	}
 +    }
-+
+ 
+-  rtp_session = session->master_session->rtp_session;
 +  // Duplicate / overlapping request within the dedup window — Bluesound will
 +  // re-ask when a resend is still in flight; honouring every copy doubles
 +  // UDP load on the live audio path.
@@ -1819,7 +1883,7 @@ index 4290b75..495b91a 100644
  }
  
  static int
-@@ -2162,6 +3040,10 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2162,6 +3094,13 @@ packets_sync_send(struct airplay_master_session *ams)
    struct airplay_session *session;
    struct timespec ts;
    bool is_sync_time;
@@ -1827,10 +1891,25 @@ index 4290b75..495b91a 100644
 +  // used to live here as a file-scope static is now per-session (see the struct)
 +  // so every speaker gets a line, not just whichever one ran first.
 +  int64_t divergence_ms;
++  struct rtcp_timestamp wire_stamp;
++  int64_t apple_offset_ns = 0;
++  uint64_t apple_grandmaster;
  
    // Check if it is time send a sync packet to sessions that are already running
    is_sync_time = rtp_sync_is_time(ams->rtp_session);
-@@ -2177,6 +3059,24 @@ packets_sync_send(struct airplay_master_session *ams)
+@@ -2169,6 +3108,11 @@ packets_sync_send(struct airplay_master_session *ams)
+   // Just used for logging, the clock shouldn't be too far from ams->cur_stamp.ts
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+ 
++  // DALI patch: on Apple's clock the anchor must be in that clock's time. Read
++  // once per round so every speaker in the room gets the same conversion.
++  if (ams->use_ptp && ptpd_apple_time(&apple_offset_ns, &apple_grandmaster))
++    ams->rtp_session->ptp_clock_id = apple_grandmaster;
++
+   for (session = airplay_sessions; session; session = session->next)
+     {
+       if (session->master_session != ams)
+@@ -2177,12 +3121,37 @@ packets_sync_send(struct airplay_master_session *ams)
        cur_stamp = ams->cur_stamp;
  
        // Apply user configured offset
@@ -1853,11 +1932,28 @@ index 4290b75..495b91a 100644
 +          session->offset_samples = dev->offset_ms * ams->rtp_session->quality.sample_rate / 1000;
 +      }
        cur_stamp.pos -= session->offset_samples;
++      wire_stamp = cur_stamp;
++      if (apple_offset_ns)
++	{
++	  int64_t wire_ns = (int64_t)cur_stamp.ts.tv_sec * 1000000000LL + cur_stamp.ts.tv_nsec + apple_offset_ns;
++	  wire_stamp.ts.tv_sec = wire_ns / 1000000000LL;
++	  wire_stamp.ts.tv_nsec = wire_ns % 1000000000LL;
++	}
  
        // A device has joined and should get an init sync packet
-@@ -2193,6 +3093,43 @@ packets_sync_send(struct airplay_master_session *ams)
+       if (session->state == AIRPLAY_STATE_CONNECTED)
  	{
- 	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x80);
+-	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x90);
++	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, wire_stamp, 0x90);
+ 	  control_packet_send(session, sync_pkt);
+ 
+ 	  DPRINTF(E_DBG, L_AIRPLAY, "Start sync packet sent to '%s': offset=%d, cur_pos=%" PRIu32 ", cur_ts=%ld.%09ld, clock=%ld.%09ld, rtptime=%" PRIu32 ", timing=%s\n",
+@@ -2191,8 +3160,45 @@ packets_sync_send(struct airplay_master_session *ams)
+ 	}
+       else if (is_sync_time && session->state == AIRPLAY_STATE_STREAMING)
+ 	{
+-	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, cur_stamp, 0x80);
++	  sync_pkt = rtp_sync_packet_next(ams->rtp_session, wire_stamp, 0x80);
  	  control_packet_send(session, sync_pkt);
 +
 +	  // DALI patch: the joining-device branch above already logs cur_ts (the
@@ -1899,7 +1995,7 @@ index 4290b75..495b91a 100644
  	}
      }
  }
-@@ -3035,6 +3972,26 @@ response_handler_record(struct evrtsp_request *req, struct airplay_session *sess
+@@ -3035,6 +4041,26 @@ response_handler_record(struct evrtsp_request *req, struct airplay_session *sess
    return AIRPLAY_SEQ_CONTINUE;
  }
  
@@ -1926,7 +2022,7 @@ index 4290b75..495b91a 100644
  static enum airplay_seq_type
  response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session *session)
  {
-@@ -3097,6 +4054,9 @@ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session
+@@ -3097,6 +4123,9 @@ response_handler_setup_stream(struct evrtsp_request *req, struct airplay_session
        goto error;
      }
  
@@ -1936,7 +2032,7 @@ index 4290b75..495b91a 100644
    session->state = AIRPLAY_STATE_SETUP;
  
    plist_free(response);
-@@ -3623,14 +4583,14 @@ static struct airplay_seq_definition airplay_seq_definition[] =
+@@ -3623,14 +4652,14 @@ static struct airplay_seq_definition airplay_seq_definition[] =
    { AIRPLAY_SEQ_STOP, session_success, session_failure },
    { AIRPLAY_SEQ_FAILURE, session_success, session_failure},
    { AIRPLAY_SEQ_PIN_START, session_success, session_failure },
@@ -1953,7 +2049,7 @@ index 4290b75..495b91a 100644
  };
  
  // The size of the second array dimension MUST at least be the size of largest
-@@ -3669,7 +4629,7 @@ static struct airplay_seq_request airplay_seq_request[][7] =
+@@ -3669,7 +4698,7 @@ static struct airplay_seq_request airplay_seq_request[][7] =
      { AIRPLAY_SEQ_PIN_START, "PIN start", EVRTSP_REQ_POST, payload_make_pin_start, response_handler_pin_start, NULL, "/pair-pin-start", false },
    },
    {
@@ -1962,7 +2058,29 @@ index 4290b75..495b91a 100644
    },
    {
      { AIRPLAY_SEQ_SEND_TEXT, "SET_PARAMETER (text)", EVRTSP_REQ_SET_PARAMETER, payload_make_send_text, NULL, "application/x-dmap-tagged", NULL, true },
-@@ -3816,7 +4776,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
+@@ -3707,8 +4736,21 @@ sequence_continue_cb(struct evrtsp_request *req, void *arg)
+   struct airplay_seq_ctx *seq_ctx = arg;
+   struct airplay_seq_request *cur_request = seq_ctx->cur_request;
+   struct airplay_session *session = seq_ctx->session;
++  struct airplay_session *s;
+   enum airplay_seq_type seq_type;
+ 
++  // DALI patch: a reply can complete after shutdown or another failure already
++  // freed the session (see session_cleanup). Don't touch freed memory.
++  for (s = airplay_sessions; s && s != session; s = s->next)
++    ; /* EMPTY */
++
++  if (!s)
++    {
++      DPRINTF(E_WARN, L_AIRPLAY, "Ignoring reply to %s, the session is already gone\n", cur_request->name);
++      free(seq_ctx);
++      return;
++    }
++
+   session->reqs_in_flight--;
+   if (!session->reqs_in_flight)
+     evrtsp_connection_set_closecb(session->ctrl, rtsp_close_cb, session);
+@@ -3816,7 +4858,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
  
    ret = evrtsp_make_request(session->ctrl, req, cur_request->rtsp_type, uri);
    if (ret < 0)
@@ -1977,7 +2095,7 @@ index 4290b75..495b91a 100644
  
    evrtsp_connection_set_closecb(session->ctrl, NULL, NULL);
  
-@@ -3830,11 +4796,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
+@@ -3830,11 +4878,13 @@ sequence_continue(struct airplay_seq_ctx *seq_ctx)
    if (req)
      evrtsp_request_free(req);
  
@@ -1996,7 +2114,7 @@ index 4290b75..495b91a 100644
  
    free(seq_ctx);
  }
-@@ -4257,6 +5225,7 @@ airplay_write(struct output_buffer *obuf)
+@@ -4257,6 +5307,7 @@ airplay_write(struct output_buffer *obuf)
  	  while (evbuffer_get_length(ams->input_buffer) >= ams->rawbuf_size)
  	    {
  	      evbuffer_remove(ams->input_buffer, ams->rawbuf, ams->rawbuf_size);
@@ -2004,7 +2122,7 @@ index 4290b75..495b91a 100644
  	      ams->input_buffer_samples -= ams->samples_per_packet;
  
  	      packets_send(ams);
-@@ -4276,6 +5245,7 @@ airplay_write(struct output_buffer *obuf)
+@@ -4276,6 +5327,7 @@ airplay_write(struct output_buffer *obuf)
  	evtimer_add(keep_alive_timer, &keep_alive_tv);
  
        session->state = AIRPLAY_STATE_STREAMING;
@@ -2158,7 +2276,7 @@ index 5b3d418..b1b05ea 100644
    return session;
  }
 diff --git a/src/player.c b/src/player.c
-index f9ce616..c5427da 100644
+index f9ce616..0fc806c 100644
 --- a/src/player.c
 +++ b/src/player.c
 @@ -58,6 +58,12 @@
@@ -2197,16 +2315,17 @@ index f9ce616..c5427da 100644
  
  // Shorthand condition for outputs_start and outputs_device_start, both need to
  // know if they should only probe the device, or fully start it.
-@@ -155,6 +172,8 @@ struct speaker_attr_param
+@@ -155,6 +172,9 @@ struct speaker_attr_param
    struct media_quality quality;
    enum media_format format;
    int offset_ms;
 +  int channel_mix;
 +  bool rear_direct;
++  bool test_circle;
  
    int audio_fd;
    int metadata_fd;
-@@ -239,6 +258,10 @@ struct player_source
+@@ -239,6 +259,10 @@ struct player_source
    // This should at any time match the millisecond position of the media that is
    // coming out of your device. Will be 0 during initial buffering.
    uint32_t pos_ms;
@@ -2217,7 +2336,7 @@ index f9ce616..c5427da 100644
  
    // How many samples the outputs buffer before playing (=delay)
    int output_buffer_samples;
-@@ -261,6 +284,9 @@ struct player_session
+@@ -261,6 +285,9 @@ struct player_session
    // It will be equal to:
    // pts = start_ts + ticks_elapsed * player_tick_interval
    struct timespec pts;
@@ -2227,7 +2346,7 @@ index f9ce616..c5427da 100644
  
    // Equals current number of samples written to outputs
    uint32_t pos;
-@@ -313,6 +339,10 @@ static int clear_queue_on_stop_disabled;
+@@ -313,6 +340,10 @@ static int clear_queue_on_stop_disabled;
  
  // Player status
  static enum play_status player_state;
@@ -2238,7 +2357,7 @@ index f9ce616..c5427da 100644
  static enum repeat_mode repeat;
  static char shuffle;
  static char consume;
-@@ -327,6 +357,33 @@ static struct event *pb_timer_ev;
+@@ -327,6 +358,33 @@ static struct event *pb_timer_ev;
  
  // Time between ticks, i.e. time between when playback_cb() is invoked
  static struct timespec player_tick_interval;
@@ -2272,7 +2391,7 @@ index f9ce616..c5427da 100644
  // Timer resolution
  static struct timespec player_timer_res;
  
-@@ -855,6 +912,7 @@ session_update_read_start(uint32_t seek_ms)
+@@ -855,6 +913,7 @@ session_update_read_start(uint32_t seek_ms)
      return;
  
    pb_session.reading_now->pos_ms     = seek_ms;
@@ -2280,7 +2399,7 @@ index f9ce616..c5427da 100644
    pb_session.reading_now->seek_ms    = seek_ms;
    pb_session.reading_now->read_start = pb_session.pos;
  
-@@ -864,7 +922,7 @@ session_update_read_start(uint32_t seek_ms)
+@@ -864,7 +923,7 @@ session_update_read_start(uint32_t seek_ms)
  static inline void
  session_update_read(int nsamples)
  {
@@ -2289,7 +2408,7 @@ index f9ce616..c5427da 100644
  
    // Did we just complete our first read? Then set the start timestamp
    if (pb_session.start_ts.tv_sec == 0)
-@@ -881,11 +939,13 @@ session_update_read(int nsamples)
+@@ -881,11 +940,13 @@ session_update_read(int nsamples)
    if (!pb_session.playing_now->quality.sample_rate)
      return;
  
@@ -2306,7 +2425,7 @@ index f9ce616..c5427da 100644
  }
  
  static void
-@@ -928,9 +988,94 @@ session_update_read_quality(struct media_quality *quality)
+@@ -928,9 +989,94 @@ session_update_read_quality(struct media_quality *quality)
  static void
  session_update_read_ts(struct timespec *ts)
  {
@@ -2339,11 +2458,11 @@ index f9ce616..c5427da 100644
 +
 +  if (clock_gettime(CLOCK_MONOTONIC, &now_ts) < 0)
 +    goto out;
- 
++
 +  // Not anchored yet: the first read sets pts from start_ts.
 +  if (pb_session.pts.tv_sec == 0 && pb_session.pts.tv_nsec == 0)
 +    goto out;
-+
+ 
 +  if (timespec_cmp(pb_session.pts, now_ts) <= 0)
 +    {
 +      diff = timespec_sub(now_ts, pb_session.pts);
@@ -2402,7 +2521,7 @@ index f9ce616..c5427da 100644
  }
  
  static void
-@@ -947,7 +1092,10 @@ static void
+@@ -947,7 +1093,10 @@ static void
  session_update_play_metadata(struct input_metadata *metadata)
  {
    if (metadata->pos_is_updated)
@@ -2414,7 +2533,7 @@ index f9ce616..c5427da 100644
    if (metadata->len_ms)
      pb_session.playing_now->len_ms = metadata->len_ms;
  }
-@@ -961,6 +1109,17 @@ session_restart(void)
+@@ -961,6 +1110,17 @@ session_restart(void)
    pb_session.pts.tv_nsec = 0;
    pb_session.read_deficit = 0;
    pb_session.metadata_sent = 0;
@@ -2432,7 +2551,7 @@ index f9ce616..c5427da 100644
  }
  
  static void
-@@ -1272,7 +1431,10 @@ static void
+@@ -1272,7 +1432,10 @@ static void
  playback_cb(int fd, short what, void *arg)
  {
    struct timespec ts;
@@ -2443,7 +2562,7 @@ index f9ce616..c5427da 100644
    int nbytes;
    int nsamples;
    int i;
-@@ -1280,20 +1442,162 @@ playback_cb(int fd, short what, void *arg)
+@@ -1280,20 +1443,162 @@ playback_cb(int fd, short what, void *arg)
  
    // Check if we missed any timer expirations
    overrun = 0;
@@ -2612,7 +2731,7 @@ index f9ce616..c5427da 100644
    // We are too delayed, probably some output blocked: reset if first overrun or abort if second overrun
    if (overrun > pb_write_deficit_max)
      {
-@@ -1317,7 +1621,7 @@ playback_cb(int fd, short what, void *arg)
+@@ -1317,7 +1622,7 @@ playback_cb(int fd, short what, void *arg)
    else
      {
        if (overrun > 1) // An overrun of 1 is no big deal
@@ -2621,7 +2740,7 @@ index f9ce616..c5427da 100644
  
        pb_write_recovery = false;
      }
-@@ -1326,6 +1630,9 @@ playback_cb(int fd, short what, void *arg)
+@@ -1326,6 +1631,9 @@ playback_cb(int fd, short what, void *arg)
    session_dump(true);
  #endif
  
@@ -2631,7 +2750,7 @@ index f9ce616..c5427da 100644
    // The pessimistic approach: Assume you won't get anything, then anything that
    // comes your way is a positive surprise.
    pb_session.read_deficit += (1 + overrun) * pb_session.bufsize;
-@@ -1344,6 +1651,11 @@ playback_cb(int fd, short what, void *arg)
+@@ -1344,6 +1652,11 @@ playback_cb(int fd, short what, void *arg)
  	}
        if (nbytes == 0)
  	{
@@ -2643,7 +2762,7 @@ index f9ce616..c5427da 100644
  	  break;
  	}
  
-@@ -1372,6 +1684,17 @@ playback_cb(int fd, short what, void *arg)
+@@ -1372,6 +1685,17 @@ playback_cb(int fd, short what, void *arg)
  	}
      }
  
@@ -2661,7 +2780,7 @@ index f9ce616..c5427da 100644
    if (pb_session.read_deficit_max && pb_session.read_deficit > pb_session.read_deficit_max)
      {
        DPRINTF(E_LOG, L_PLAYER, "Source is not providing sufficient data, temporarily suspending playback (deficit=%zu/%zu bytes)\n",
-@@ -1507,13 +1830,23 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
+@@ -1507,13 +1831,23 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
  
        // The device can fail outside of playback, e.g. if it disconnects after a
        // flush command
@@ -2690,7 +2809,7 @@ index f9ce616..c5427da 100644
  	goto out;
  
        DPRINTF(E_LOG, L_PLAYER, "Attempting reconnection in %d sec to the %s device '%s'\n", PLAYER_SPEAKER_RESURRECT_TIME, device->type_name, device->name);
-@@ -1524,6 +1857,58 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
+@@ -1524,6 +1858,58 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
    else if (status == OUTPUT_STATE_STOPPED)
      {
        DPRINTF(E_INFO, L_PLAYER, "The %s device '%s' stopped\n", device->type_name, device->name);
@@ -2749,7 +2868,7 @@ index f9ce616..c5427da 100644
      }
    else
      {
-@@ -1541,19 +1926,27 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
+@@ -1541,19 +1927,27 @@ device_streaming_cb(struct output_device *device, enum output_device_state statu
  static void
  device_volume_cb(struct output_device *device, enum output_device_state status)
  {
@@ -2777,7 +2896,7 @@ index f9ce616..c5427da 100644
    outputs_device_cb_set(device, device_streaming_cb);
  
   out:
-@@ -1562,7 +1955,7 @@ device_volume_cb(struct output_device *device, enum output_device_state status)
+@@ -1562,7 +1956,7 @@ device_volume_cb(struct output_device *device, enum output_device_state status)
    if (outputs_sessions_count() == 0)
      pb_suspend();
  
@@ -2786,7 +2905,7 @@ index f9ce616..c5427da 100644
  }
  
  static void
-@@ -1681,6 +2074,74 @@ player_pmap(void *p)
+@@ -1681,6 +2075,74 @@ player_pmap(void *p)
  
  /* ------------------------- Internal playback routines --------------------- */
  
@@ -2861,7 +2980,7 @@ index f9ce616..c5427da 100644
  static int
  pb_timer_start(void)
  {
-@@ -1691,7 +2152,37 @@ pb_timer_start(void)
+@@ -1691,7 +2153,37 @@ pb_timer_start(void)
    // playback loop has been kicked off, we deactivate them
    outputs_stop_delayed_cancel();
  
@@ -2899,7 +3018,7 @@ index f9ce616..c5427da 100644
    if (ret < 0)
      {
        DPRINTF(E_LOG, L_PLAYER, "Could not add playback timer\n");
-@@ -1705,7 +2196,8 @@ pb_timer_start(void)
+@@ -1705,7 +2197,8 @@ pb_timer_start(void)
  #ifdef HAVE_TIMERFD
    ret = timerfd_settime(pb_timer_fd, 0, &tick, NULL);
  #else
@@ -2909,7 +3028,7 @@ index f9ce616..c5427da 100644
  #endif
    if (ret < 0)
      {
-@@ -1730,7 +2222,7 @@ pb_timer_stop(void)
+@@ -1730,7 +2223,7 @@ pb_timer_stop(void)
  #ifdef HAVE_TIMERFD
    ret = timerfd_settime(pb_timer_fd, 0, &tick, NULL);
  #else
@@ -2918,7 +3037,7 @@ index f9ce616..c5427da 100644
  #endif
    if (ret < 0)
      {
-@@ -1803,6 +2295,7 @@ pb_session_stop(void)
+@@ -1803,6 +2296,7 @@ pb_session_stop(void)
  static void
  pb_abort(void)
  {
@@ -2926,7 +3045,7 @@ index f9ce616..c5427da 100644
    // Immediate stop of all outputs
    outputs_stop(device_streaming_cb);
    outputs_metadata_purge();
-@@ -1984,6 +2477,7 @@ playing_now(void *arg, int *retval)
+@@ -1984,6 +2478,7 @@ playing_now(void *arg, int *retval)
  static enum command_state
  playback_stop(void *arg, int *retval)
  {
@@ -2934,7 +3053,7 @@ index f9ce616..c5427da 100644
    if (player_state == PLAY_STOPPED)
      {
        *retval = 0;
-@@ -2030,6 +2524,7 @@ playback_start_bh(void *arg, int *retval)
+@@ -2030,6 +2525,7 @@ playback_start_bh(void *arg, int *retval)
  
    // We also ask listeners to update speaker/volume state, since it is possible
    // some of the speakers we tried to start responded with failure
@@ -2942,7 +3061,7 @@ index f9ce616..c5427da 100644
    status_update(PLAY_PLAYING, LISTENER_PLAYER | LISTENER_SPEAKER | LISTENER_VOLUME);
  
    *retval = 0;
-@@ -2470,6 +2965,7 @@ playback_pause_bh(void *arg, int *retval)
+@@ -2470,6 +2966,7 @@ playback_pause_bh(void *arg, int *retval)
  static enum command_state
  playback_pause(void *arg, int *retval)
  {
@@ -2950,7 +3069,7 @@ index f9ce616..c5427da 100644
    if (player_state == PLAY_STOPPED)
      {
        *retval = -1;
-@@ -2498,6 +2994,7 @@ playback_pause(void *arg, int *retval)
+@@ -2498,6 +2995,7 @@ playback_pause(void *arg, int *retval)
  static enum command_state
  playback_flush(void *arg, int *retval)
  {
@@ -2958,7 +3077,7 @@ index f9ce616..c5427da 100644
    if (player_state == PLAY_STOPPED)
      {
        *retval = -1;
-@@ -2551,6 +3048,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
+@@ -2551,6 +3049,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
    spk->relvol = device->relvol;
    spk->absvol = device->volume;
    spk->offset_ms = device->offset_ms;
@@ -2967,7 +3086,7 @@ index f9ce616..c5427da 100644
  
    spk->supported_formats = device->supported_formats;
    // Devices supporting more than one format should at least have default_format set
-@@ -2562,6 +3061,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
+@@ -2562,6 +3062,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
      spk->format = device->supported_formats;
  
    spk->selected = OUTPUTS_DEVICE_DISPLAY_SELECTED(device);
@@ -2976,7 +3095,7 @@ index f9ce616..c5427da 100644
  
    spk->has_password = device->has_password;
    spk->has_video = device->has_video;
-@@ -2921,6 +3422,50 @@ speaker_format_set(void *arg, int *retval)
+@@ -2921,6 +3423,61 @@ speaker_format_set(void *arg, int *retval)
    return COMMAND_END;
  }
  
@@ -2987,6 +3106,17 @@ index f9ce616..c5427da 100644
 +  struct speaker_attr_param *param = arg;
 +
 +  outputs_rear_direct = param->rear_direct;
++  *retval = 0;
++  return COMMAND_END;
++}
++
++// Between two writes, so the front and back streams start on the same sample.
++static enum command_state
++test_circle_set(void *arg, int *retval)
++{
++  struct speaker_attr_param *param = arg;
++
++  outputs_test_circle = param->test_circle;
 +  *retval = 0;
 +  return COMMAND_END;
 +}
@@ -3027,7 +3157,7 @@ index f9ce616..c5427da 100644
  static enum command_state
  speaker_offset_ms_set(void *arg, int *retval)
  {
-@@ -2978,6 +3523,9 @@ speaker_resurrect(void *arg, int *retval)
+@@ -2978,6 +3535,9 @@ speaker_resurrect(void *arg, int *retval)
        // Playback was suspended by device_streaming_cb() because the speaker was
        // the only one playing. In that case we need to first resume the source,
        // then wait for the speaker to reactivate, and then run bottom half.
@@ -3037,7 +3167,7 @@ index f9ce616..c5427da 100644
        *retval = pb_resume();
        if (*retval < 0)
  	goto out;
-@@ -3661,6 +4209,27 @@ player_speaker_format_set(uint64_t id, enum media_format format)
+@@ -3661,6 +4221,37 @@ player_speaker_format_set(uint64_t id, enum media_format format)
    return commands_exec_sync(cmdbase, speaker_format_set, speaker_generic_bh, &param);
  }
  
@@ -3049,6 +3179,16 @@ index f9ce616..c5427da 100644
 +  param.rear_direct = direct;
 +
 +  return commands_exec_sync(cmdbase, rear_direct_set, NULL, &param);
++}
++
++int
++player_test_circle_set(bool on)
++{
++  struct speaker_attr_param param;
++
++  param.test_circle = on;
++
++  return commands_exec_sync(cmdbase, test_circle_set, NULL, &param);
 +}
 +
 +int
@@ -3065,7 +3205,7 @@ index f9ce616..c5427da 100644
  int
  player_speaker_offset_ms_set(uint64_t id, int offset_ms)
  {
-@@ -3900,6 +4469,35 @@ player_raop_verification_kickoff(char **arglist)
+@@ -3900,6 +4491,35 @@ player_raop_verification_kickoff(char **arglist)
  
  /* ---------------------------- Thread: player ------------------------------ */
  
@@ -3101,7 +3241,7 @@ index f9ce616..c5427da 100644
  static void *
  player(void *arg)
  {
-@@ -3907,6 +4505,9 @@ player(void *arg)
+@@ -3907,6 +4527,9 @@ player(void *arg)
    int ret;
  
    thread_setname("player");
@@ -3111,7 +3251,7 @@ index f9ce616..c5427da 100644
  
    ret = db_perthread_init();
    if (ret < 0)
-@@ -3998,7 +4599,7 @@ player_init(void)
+@@ -3998,7 +4621,7 @@ player_init(void)
  #ifdef HAVE_TIMERFD
    CHECK_NULL(L_PLAYER, pb_timer_ev = event_new(evbase_player, pb_timer_fd, EV_READ | EV_PERSIST, playback_cb, NULL));
  #else
@@ -3121,7 +3261,7 @@ index f9ce616..c5427da 100644
    CHECK_NULL(L_PLAYER, cmdbase = commands_base_new(evbase_player, NULL));
  
 diff --git a/src/player.h b/src/player.h
-index 258d8e1..fa1c46e 100644
+index 258d8e1..a12e04c 100644
 --- a/src/player.h
 +++ b/src/player.h
 @@ -37,11 +37,17 @@ struct player_speaker_info {
@@ -3142,7 +3282,7 @@ index 258d8e1..fa1c46e 100644
    bool has_password;
    bool requires_auth;
    bool needs_auth_key;
-@@ -135,6 +141,12 @@ player_speaker_format_set(uint64_t id, enum media_format format);
+@@ -135,6 +141,15 @@ player_speaker_format_set(uint64_t id, enum media_format format);
  int
  player_speaker_offset_ms_set(uint64_t id, int offset_ms);
  
@@ -3152,14 +3292,307 @@ index 258d8e1..fa1c46e 100644
 +int
 +player_rear_direct_set(bool direct);
 +
++int
++player_test_circle_set(bool on);
++
  int
  player_streaming_register(int *audio_fd, int *metadata_fd, enum media_format format, struct media_quality quality);
  
 diff --git a/src/ptpd.c b/src/ptpd.c
-index 0fa7736..55a16b0 100644
+index 0fa7736..0d8782f 100644
 --- a/src/ptpd.c
 +++ b/src/ptpd.c
-@@ -120,7 +120,16 @@ ptpd_init(uint64_t clock_id_seed)
+@@ -25,6 +25,16 @@
+ #include "logger.h"
+ #include "conffile.h"
+ 
++#ifdef __APPLE__
++#include <arpa/inet.h>
++#include <dlfcn.h>
++#include <ifaddrs.h>
++#include <mach/mach_time.h>
++#include <net/if.h>
++#include <pthread.h>
++#include <time.h>
++#endif
++
+ static struct airptp_handle *ptpd_hdl;
+ static bool airptp_create_own_service = false;
+ 
+@@ -47,9 +57,221 @@ hexdump(const char *msg, uint8_t *mem, size_t len)
+   DHEXDUMP(E_DBG, L_AIRPLAY, mem, len, msg);
+ }
+ 
++#ifdef __APPLE__
++/* ------------------------ DALI patch: Apple's PTP clock ------------------- */
++// TimeSync is a private framework, so everything is looked up at run time and a
++// missing symbol just means the engine falls back to its own clock.
++
++#define APPLE_PEERS_MAX 16
++#define APPLE_CFSTRING_UTF8 0x08000100
++
++struct apple_peer
++{
++  uint32_t addr; // Host byte order, 0 = free slot
++  char ifname[IF_NAMESIZE];
++};
++
++static struct
++{
++  void *clock;
++  uint64_t clock_id;
++  int (*port_add)(void *clock, const void *ifname, uint32_t addr, uint64_t *id, uint16_t *port);
++  int (*port_remove)(void *clock, const void *ifname, uint32_t addr);
++  uint64_t (*time_get)(void *clock, uint64_t host_time, uint64_t *grandmaster);
++  const void *(*cfstr_make)(const void *alloc, const char *str, uint32_t encoding);
++  void (*cf_release)(const void *obj);
++  pthread_mutex_t lock;
++  struct apple_peer peers[APPLE_PEERS_MAX];
++} apple = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++static bool
++apple_clock_open(void)
++{
++  const char *enabled = getenv("DALI_APPLE_CLOCK");
++  uint64_t (*id_get)(void);
++  void *(*clock_make)(uint64_t id);
++  void *ts;
++  void *cf;
++
++  if (!enabled || strcmp(enabled, "1") != 0)
++    return false;
++
++  ts = dlopen("/System/Library/PrivateFrameworks/TimeSync.framework/TimeSync", RTLD_NOW);
++  cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
++  if (!ts || !cf)
++    return false;
++
++  id_get = dlsym(ts, "TimeSyncSystemDomainClockIdentifier");
++  clock_make = dlsym(ts, "TimeSyncClockCreateWithClockIdentifier");
++  apple.port_add = dlsym(ts, "TimeSyncClockAddUDPv4EndToEndPortAndGetIdentity");
++  apple.port_remove = dlsym(ts, "TimeSyncClockRemoveUDPv4EndToEndPort");
++  apple.time_get = dlsym(ts, "TimeSyncClockGetClockTimeAndGrandmasterIdentityForHostTime");
++  apple.cfstr_make = dlsym(cf, "CFStringCreateWithCString");
++  apple.cf_release = dlsym(cf, "CFRelease");
++  if (!id_get || !clock_make || !apple.port_add || !apple.port_remove || !apple.time_get
++      || !apple.cfstr_make || !apple.cf_release)
++    return false;
++
++  apple.clock_id = id_get();
++  if (apple.clock_id == 0 || apple.clock_id == UINT64_MAX)
++    return false;
++
++  apple.clock = clock_make(apple.clock_id);
++  return (apple.clock != NULL);
++}
++
++// Finds the interface whose subnet holds addr (host byte order)
++static int
++apple_ifname_get(char ifname[IF_NAMESIZE], uint32_t addr)
++{
++  struct ifaddrs *list;
++  struct ifaddrs *i;
++  uint32_t local;
++  uint32_t mask;
++  int ret = -1;
++
++  if (getifaddrs(&list) < 0)
++    return -1;
++
++  for (i = list; i && ret < 0; i = i->ifa_next)
++    {
++      if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET
++          || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
++	continue;
++
++      local = ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr);
++      mask = ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr);
++      if ((local & mask) != (addr & mask))
++	continue;
++
++      snprintf(ifname, IF_NAMESIZE, "%s", i->ifa_name);
++      ret = 0;
++    }
++
++  freeifaddrs(list);
++  return ret;
++}
++
++static int
++apple_peer_add(uint32_t *slave_id, const char *straddr)
++{
++  struct in_addr in;
++  struct apple_peer peer = { 0 };
++  const void *cfname;
++  uint64_t port_id;
++  uint16_t port;
++  int ret;
++  int i;
++
++  if (inet_pton(AF_INET, straddr, &in) != 1)
++    return -1;
++
++  peer.addr = ntohl(in.s_addr);
++  if (apple_ifname_get(peer.ifname, peer.addr) < 0)
++    return -1;
++
++  pthread_mutex_lock(&apple.lock);
++  for (i = 0; i < APPLE_PEERS_MAX && apple.peers[i].addr; i++)
++    ;
++  if (i == APPLE_PEERS_MAX || !(cfname = apple.cfstr_make(NULL, peer.ifname, APPLE_CFSTRING_UTF8)))
++    {
++      pthread_mutex_unlock(&apple.lock);
++      return -1;
++    }
++
++  ret = apple.port_add(apple.clock, cfname, peer.addr, &port_id, &port);
++  apple.cf_release(cfname);
++  if (ret == 0)
++    {
++      apple.peers[i] = peer;
++      *slave_id = i + 1;
++    }
++  pthread_mutex_unlock(&apple.lock);
++
++  DPRINTF(E_LOG, L_AIRPLAY, "AI event=apple_clock_peer_add addr=%s if=%s result=0x%x\n", straddr, peer.ifname, ret);
++  return (ret == 0) ? 0 : -1;
++}
++
++static void
++apple_peer_remove(uint32_t slave_id)
++{
++  struct apple_peer *peer;
++  const void *cfname;
++
++  if (slave_id == 0 || slave_id > APPLE_PEERS_MAX)
++    return;
++
++  pthread_mutex_lock(&apple.lock);
++  peer = &apple.peers[slave_id - 1];
++  if (peer->addr && (cfname = apple.cfstr_make(NULL, peer->ifname, APPLE_CFSTRING_UTF8)))
++    {
++      apple.port_remove(apple.clock, cfname, peer->addr);
++      apple.cf_release(cfname);
++      memset(peer, 0, sizeof(*peer));
++    }
++  pthread_mutex_unlock(&apple.lock);
++}
++#endif /* __APPLE__ */
++
++bool
++ptpd_apple_time(int64_t *offset_ns, uint64_t *grandmaster)
++{
++#ifdef __APPLE__
++  static int64_t last_offset_ns; // Player thread only
++  static uint64_t last_grandmaster;
++  uint64_t before, after, host, best_host = 0;
++  uint64_t best_gap = UINT64_MAX;
++  uint64_t clock_ns;
++  struct timespec ts, best_ts = { 0 };
++  int i;
++
++  if (!apple.clock)
++    return false;
++
++  // Pair the two clocks tightly; a preempted reading would shift the anchor
++  for (i = 0; i < 4; i++)
++    {
++      before = mach_absolute_time();
++      clock_gettime(CLOCK_MONOTONIC, &ts);
++      after = mach_absolute_time();
++      if (after - before >= best_gap)
++	continue;
++      best_gap = after - before;
++      host = before + best_gap / 2;
++      best_host = host;
++      best_ts = ts;
++    }
++
++  *grandmaster = 0;
++  clock_ns = apple.time_get(apple.clock, best_host, grandmaster);
++  if (clock_ns == 0 || clock_ns == UINT64_MAX)
++    {
++      // A failed reading must not drop the anchor back to our own time base
++      if (!last_grandmaster)
++	return false;
++      *offset_ns = last_offset_ns;
++      *grandmaster = last_grandmaster;
++      return true;
++    }
++  if (*grandmaster == 0 || *grandmaster == UINT64_MAX)
++    *grandmaster = apple.clock_id;
++
++  *offset_ns = (int64_t)clock_ns - ((int64_t)best_ts.tv_sec * 1000000000LL + best_ts.tv_nsec);
++  last_offset_ns = *offset_ns;
++  last_grandmaster = *grandmaster;
++  return true;
++#else
++  return false;
++#endif
++}
++
+ uint64_t
+ ptpd_clock_id_get(void)
+ {
++#ifdef __APPLE__
++  if (apple.clock)
++    return apple.clock_id;
++#endif
+   uint64_t clock_id;
+   int ret;
+ 
+@@ -60,12 +282,23 @@ ptpd_clock_id_get(void)
+ int
+ ptpd_slave_add(uint32_t *slave_id, const char *addr)
+ {
++#ifdef __APPLE__
++  if (apple.clock)
++    return apple_peer_add(slave_id, addr);
++#endif
+   return airptp_peer_add(slave_id, addr, ptpd_hdl);
+ }
+ 
+ void
+ ptpd_slave_remove(uint32_t slave_id)
+ {
++#ifdef __APPLE__
++  if (apple.clock)
++    {
++      apple_peer_remove(slave_id);
++      return;
++    }
++#endif
+   airptp_peer_remove(slave_id, ptpd_hdl);
+ }
+ 
+@@ -79,6 +312,14 @@ ptpd_find_or_bind(void)
+   if (bind_address && strcmp(bind_address, "::") == 0)
+     bind_address = NULL;
+ 
++#ifdef __APPLE__
++  if (apple_clock_open())
++    {
++      DPRINTF(E_LOG, L_AIRPLAY, "AI event=apple_clock_in_use clock_id=%" PRIx64 "\n", apple.clock_id);
++      return 0;
++    }
++#endif
++
+   airptp_callbacks_register(&cb);
+ 
+   // Check if the host has an instance of airptp running we can use, otherwise
+@@ -109,6 +350,11 @@ ptpd_init(uint64_t clock_id_seed)
+   struct airptp_callbacks cb = { .logmsg = logmsg, .hexdump = hexdump, .thread_name_set = thread_setname };
+   int ret;
+ 
++#ifdef __APPLE__
++  if (apple.clock)
++    return 0;
++#endif
++
+   airptp_callbacks_register(&cb);
+ 
+   if (!ptpd_hdl)
+@@ -120,7 +366,16 @@ ptpd_init(uint64_t clock_id_seed)
    else if (!airptp_create_own_service)
      return 0;
  
@@ -3177,6 +3610,45 @@ index 0fa7736..55a16b0 100644
    if (ret < 0)
      {
        DPRINTF(E_LOG, L_AIRPLAY, "%s\n", airptp_errmsg_get());
+@@ -133,5 +388,14 @@ ptpd_init(uint64_t clock_id_seed)
+ void
+ ptpd_deinit(void)
+ {
++#ifdef __APPLE__
++  // The kernel keeps a port until it is removed, so never leave one behind
++  if (apple.clock)
++    {
++      for (uint32_t id = 1; id <= APPLE_PEERS_MAX; id++)
++	apple_peer_remove(id);
++      return;
++    }
++#endif
+   airptp_end(ptpd_hdl);
+ }
+diff --git a/src/ptpd.h b/src/ptpd.h
+index 9f9aa06..7c1ec5b 100644
+--- a/src/ptpd.h
++++ b/src/ptpd.h
+@@ -1,9 +1,19 @@
+ #ifndef __PTPD_H__
+ #define __PTPD_H__
+ 
++#include <stdbool.h>
++#include <stdint.h>
++
+ uint64_t
+ ptpd_clock_id_get(void);
+ 
++// DALI patch: with DALI_APPLE_CLOCK=1 the engine uses macOS's own PTP clock
++// instead of binding 319/320, so Apple's AirPlay can run at the same time.
++// Gives the offset from CLOCK_MONOTONIC to PTP time and the current grandmaster.
++// Returns false when the engine runs its own clock (PTP time == CLOCK_MONOTONIC).
++bool
++ptpd_apple_time(int64_t *offset_ns, uint64_t *grandmaster);
++
+ int
+ ptpd_slave_add(uint32_t *slave_id, const char *addr);
+ 
 diff --git a/src/worker.c b/src/worker.c
 index 0116144..d9b4553 100644
 --- a/src/worker.c

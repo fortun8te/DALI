@@ -6,6 +6,12 @@ ROOT="$PWD"
 BREW_PREFIX="$(brew --prefix)"
 ENGINE_PREFIX="$ROOT/build/engine-install"
 ENGINE_DEPS="$ROOT/build/engine-deps"
+# The app runs on macOS 15, so its engine has to as well. Homebrew libraries keep the
+# minimum they were built for; build-release.sh checks the finished set.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+# pipe2() is new in the macOS 27 SDK. Configure would find it and the engine would then
+# fail to start on anything older (issue #7). OwnTone has its own fallback.
+export ac_cv_func_pipe2=no
 export PATH="$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/opt/flex/bin:$PATH"
 export ACLOCAL_PATH="$BREW_PREFIX/share/gettext/m4${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
 # Setting CFLAGS replaces configure's own "-g -O2", so optimisation must be named
@@ -23,8 +29,8 @@ export LEX="$ENGINE_FLEX"
 [ -f third_party/owntone/configure.ac ] || { echo 'Included engine source missing. Use the public source checkout.'; exit 1; }
 mkdir -p build/engine-src
 # Configure generates files: isolate them from the published source snapshot.
-rsync -a third_party/libinotify-kqueue/ build/engine-src/libinotify-kqueue/
-rsync -a third_party/owntone/ build/engine-src/owntone/
+rsync -a --delete third_party/libinotify-kqueue/ build/engine-src/libinotify-kqueue/
+rsync -a --delete third_party/owntone/ build/engine-src/owntone/
 (
   cd build/engine-src/libinotify-kqueue
   autoreconf -fvi

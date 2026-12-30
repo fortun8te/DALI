@@ -4736,7 +4736,20 @@ sequence_continue_cb(struct evrtsp_request *req, void *arg)
   struct airplay_seq_ctx *seq_ctx = arg;
   struct airplay_seq_request *cur_request = seq_ctx->cur_request;
   struct airplay_session *session = seq_ctx->session;
+  struct airplay_session *s;
   enum airplay_seq_type seq_type;
+
+  // DALI patch: a reply can complete after shutdown or another failure already
+  // freed the session (see session_cleanup). Don't touch freed memory.
+  for (s = airplay_sessions; s && s != session; s = s->next)
+    ; /* EMPTY */
+
+  if (!s)
+    {
+      DPRINTF(E_WARN, L_AIRPLAY, "Ignoring reply to %s, the session is already gone\n", cur_request->name);
+      free(seq_ctx);
+      return;
+    }
 
   session->reqs_in_flight--;
   if (!session->reqs_in_flight)
