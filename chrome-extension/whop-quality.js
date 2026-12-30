@@ -3,20 +3,24 @@
 // Whop embeds lessons with <mux-player> / <mux-video> (hls.js) using
 // capLevelToPlayerSize: true and auto-ABR, which frequently holds playback at
 // 270p–480p. This runs in the page's MAIN world on whop.com so it can access
-// mux-player's videoRenditions and hls instance directly and lock every video
-// to its highest available resolution automatically without forcing repeat
-// buffer flushes or full-DOM scans.
+// mux-player's videoRenditions and hls instance directly and start every video
+// at its highest resolution. It chooses once per source: after that the
+// quality menu belongs to the viewer.
 
 (() => {
   'use strict';
 
-  const VERSION = '1.2.11';
+  // Injection into an open tab reaches every frame, also those of other sites.
+  if (!/(^|\.)whop\.com$/.test(location.hostname)) return;
+
+  const VERSION = '1.2.12';
   if (window.__daliWhopQuality === VERSION) return;
   window.__daliWhopQuality = VERSION;
 
   const hookedPlayers = new WeakSet();
   const hookedRenditions = new WeakSet();
   const immediateSwitchDone = new WeakSet();
+  const settled = new WeakSet();   // players whose current source already got its top quality
 
   function getHls(player) {
     try {
@@ -57,6 +61,7 @@
   }
 
   function pickHighest(player, allowImmediate) {
+    if (settled.has(player)) return;
     const hls = getHls(player);
     if (hls && hls.config && hls.config.capLevelToPlayerSize) {
       try { hls.config.capLevelToPlayerSize = false; } catch (e) { /* ignore */ }
@@ -67,7 +72,10 @@
       if (!hookedRenditions.has(renditions) && typeof renditions.addEventListener === 'function') {
         hookedRenditions.add(renditions);
         try {
-          renditions.addEventListener('addrendition', () => pickHighest(player, true));
+          renditions.addEventListener('addrendition', () => {
+            settled.delete(player);
+            pickHighest(player, true);
+          });
         } catch (e) { /* ignore */ }
       }
 
@@ -75,6 +83,7 @@
       if (bestR >= 0 && renditions.selectedIndex !== bestR) {
         try { renditions[bestR].selected = true; } catch (e) { /* ignore */ }
       }
+      if (bestR >= 0 && !hls) settled.add(player);
     }
 
     // Independently resolve the top index in hls.levels (never assume
@@ -93,6 +102,7 @@
             immediateSwitchDone.add(hls);
             hls.currentLevel = bestHls;
           }
+          settled.add(player);
         } catch (e) { /* ignore */ }
       }
     }
@@ -103,11 +113,10 @@
     const first = !hookedPlayers.has(player);
     if (first) {
       hookedPlayers.add(player);
-      const onReady = () => pickHighest(player, true);
+      const onReady = () => { settled.delete(player); pickHighest(player, true); };
       try {
         player.addEventListener('loadedmetadata', onReady);
-        player.addEventListener('loadeddata', onReady);
-        player.addEventListener('playing', () => pickHighest(player, false));
+        player.addEventListener('loadeddata', () => pickHighest(player, true));
       } catch (e) { /* ignore */ }
     }
     pickHighest(player, first);
@@ -146,7 +155,9 @@
     mo.observe(document.documentElement || document, { childList: true, subtree: true });
   } catch (e) { /* ignore */ }
 
-  setInterval(() => {
+  // Catches a player whose quality list was not there yet. Settled ones are skipped.
+  const timer = setInterval(() => {
+    if (window.__daliWhopQuality !== VERSION) { clearInterval(timer); return; }
     if (document.visibilityState === 'hidden') return;
     scanDocument();
   }, 5000);

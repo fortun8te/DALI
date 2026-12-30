@@ -79,7 +79,7 @@ function worker() {
   context.importScripts = (file) => vm.runInContext(source(file), context);
   vm.runInContext(source('background.js'), context);
   return {
-    clock, calls, urls, pendingCuts, pendingStatus, context, runtime, injections, holdStatus: () => { holdStatus = true; }, holdCuts: () => { holdCuts = true; },
+    clock, calls, urls, tabs, pendingCuts, pendingStatus, context, runtime, injections, holdStatus: () => { holdStatus = true; }, holdCuts: () => { holdCuts = true; },
     appReply: patch => { appReply = { ...appReply, ...patch }; },
     failBeacon: value => { beaconFailure = value; },
     get reloads() { return reloads; }, localStorage,
@@ -102,7 +102,7 @@ function content({ host = 'www.youtube.com' } = {}) {
   const clock = new Clock();
   const parent = { isConnected: true };
   const makeVideo = (overrides = {}) => Object.assign(new Target(), {
-    tagName: 'VIDEO', nodeName: 'VIDEO', isConnected: true, parentElement: parent,
+    tagName: 'VIDEO', nodeName: 'VIDEO', isConnected: true, parentElement: parent, parentNode: parent,
     paused: false, ended: false, seeking: false, readyState: 4, videoWidth: 1280, videoHeight: 720,
     currentTime: 20, duration: 200, playbackRate: 1, muted: false, volume: 1,
     style: { visibility: '' }, attrs: new Map(),
@@ -1519,4 +1519,144 @@ test('a stopped app stops holding video after the shortened 2.5 s disconnect gra
   assert.equal((await w.status()).running, true, 'still held inside the grace window');
   await w.clock.advance(2000);
   assert.equal((await w.status()).running, false, 'released 3 s after the last good reading');
+});
+
+// The overlay is placed against its containing block, which is not always a
+// positioned element, and transforms change what a measured pixel is worth.
+function place(block, rect) {
+  const c = content();
+  const canvas = c.api.S.pipeline.canvas;
+  c.video.rect = rect;
+  canvas.offsetParent = block;
+  c.api.S.pipeline.syncGeometry(true);
+  return ['left', 'top', 'width', 'height'].map(k => Math.round(parseFloat(canvas.style[k])));
+}
+const block = (tagName, computed, rect, layout, offsetParent = null) => ({
+  tagName, computed, offsetParent, clientLeft: 0, clientTop: 0, scrollLeft: 0, scrollTop: 0,
+  offsetWidth: layout[0], offsetHeight: layout[1], getBoundingClientRect: () => rect,
+});
+
+test('the delayed picture covers the video inside a transformed, static container', () => {
+  const moved = block('DIV', { position: 'static', transform: 'matrix(1,0,0,1,300,100)' },
+    { left: 300, top: 100, width: 640, height: 360 }, [640, 360]);
+  assert.deepEqual(place(moved, { left: 300, top: 100, width: 640, height: 360 }), [0, 0, 640, 360]);
+});
+
+test('a scaled container does not scale the delayed picture twice', () => {
+  const scaled = block('DIV', { position: 'relative', transform: 'matrix(.5,0,0,.5,0,0)' },
+    { left: 100, top: 50, width: 400, height: 300 }, [800, 600]);
+  assert.deepEqual(place(scaled, { left: 120, top: 70, width: 320, height: 180 }), [40, 40, 640, 360]);
+});
+
+test('a plain table cell does not position the delayed picture', () => {
+  const page = block('DIV', { position: 'relative' }, { left: 10, top: 20, width: 900, height: 900 }, [900, 900]);
+  const cell = block('TD', { position: 'static', transform: 'none' }, { left: 200, top: 200, width: 700, height: 400 }, [700, 400], page);
+  assert.deepEqual(place(cell, { left: 210, top: 220, width: 640, height: 360 }), [200, 200, 640, 360]);
+});
+
+test('a fullscreen or picture-in-picture video in a shadow root is never hidden', async () => {
+  for (const kind of ['fullscreenElement', 'pictureInPictureElement']) {
+    const c = content();
+    const host = {};
+    const root = { host };
+    c.video.getRootNode = () => root;
+    root[kind] = c.video;
+    c.document[kind] = host;          // what the page itself reports
+    await c.capture();
+    assert.notEqual(c.api.S.pipeline && c.api.S.pipeline.armed, true, kind);
+    c.api.evaluate();
+    assert.equal(c.api.S.pipeline, null, kind);
+    assert.notEqual(c.video.style.visibility, 'hidden', kind);
+  }
+});
+
+test('fullscreen of the player around a shadow-root video keeps the picture delayed', async () => {
+  const c = content();
+  await c.capture();
+  const p = c.api.S.pipeline;
+  const host = { contains: () => false };   // contains() does not look into shadow roots
+  const root = { host, fullscreenElement: null };
+  c.video.getRootNode = () => root;
+  p.canvas.parentNode = root;
+  c.document.fullscreenElement = host;
+  c.document.dispatch('fullscreenchange');
+  assert.equal(c.api.S.pipeline, p);
+  assert.equal(p.armed, true);
+});
+
+test('a video directly inside a shadow root is delayed', async () => {
+  const c = content();
+  const before = c.api.S.pipeline;
+  c.video.parentElement = null;                       // a shadow root is no element
+  c.video.parentNode = { isConnected: true, nodeType: 11 };
+  await c.clock.advance(2000);
+  assert.ok(c.api.S.pipeline);
+  assert.notEqual(c.api.S.pipeline, before);
+});
+
+test('scrolling a page without video never searches the page', async () => {
+  const c = content();
+  c.videos.length = 0;
+  c.api.evaluate();
+  await c.clock.advance(5000);
+  let walks = 0;
+  const query = c.document.querySelectorAll;
+  c.document.querySelectorAll = function (selector) { walks++; return query.call(this, selector); };
+  for (let i = 0; i < 9; i++) { c.window.dispatch('scroll'); c.document.dispatch('scroll'); await c.clock.advance(100); }
+  assert.ok(walks <= 2, walks + ' page searches in 0.9 s of scrolling');
+});
+
+test('an emoji cut in half never makes the now-playing report unreadable', async () => {
+  const c = content();
+  c.document.title = 'x'.repeat(79) + '\u{1F600} and more';
+  c.media('playing');
+  await c.clock.advance(5000);
+  const title = c.messages.filter(m => m.title).at(-1).title;
+  assert.ok(title.isWellFormed());
+});
+
+test('open Whop tabs get the quality helper after an update, other sites do not', async () => {
+  const w = worker();
+  w.tabs.splice(0, 3, { id: 1, url: 'https://whop.com/a' }, { id: 3, url: 'https://notwhop.com/a' }, { id: 4 });
+  for (const fn of w.runtime.onInstalled.handlers) fn({ reason: 'update' });
+  await settle();
+  const helper = w.injections.filter(x => x.files[0] === 'whop-quality.js');
+  assert.deepEqual(helper.map(x => [x.target.tabId, x.world]), [[1, 'MAIN']]);
+});
+
+function whop(hostname = 'whop.com') {
+  const clock = new Clock();
+  const level = (height) => ({ height, width: height * 2, bitrate: height * 1000 });
+  const player = Object.assign(new Target(), { tagName: 'MUX-VIDEO', nodeType: 1,
+    hls: { config: { capLevelToPlayerSize: true }, levels: [level(270), level(1080)], autoLevelEnabled: true, nextLevel: -1, currentLevel: 0, loadLevel: 0 } });
+  const document = { visibilityState: 'visible', documentElement: {}, querySelectorAll: () => [player] };
+  const context = vm.createContext({ ...clock.globals(), document, location: { hostname }, window: {},
+    MutationObserver: class { observe() {} } });
+  vm.runInContext(source('whop-quality.js'), context);
+  return { clock, player, level };
+}
+
+test('Whop starts at the top quality and then leaves the choice to the viewer', async () => {
+  const w = whop();
+  assert.equal(w.player.hls.nextLevel, 1);
+  w.player.hls.nextLevel = 0;                    // the viewer picks 270p
+  w.player.hls.autoLevelEnabled = false;
+  await w.clock.advance(20000);
+  w.player.dispatch('playing');
+  assert.equal(w.player.hls.nextLevel, 0);
+  w.player.dispatch('loadedmetadata');           // the next lesson
+  assert.equal(w.player.hls.nextLevel, 1);
+});
+
+test('Whop quality waits for a list that loads late, and ignores other sites', async () => {
+  const w = whop();
+  const other = whop('youtube.com');
+  assert.equal(other.player.hls.nextLevel, -1);
+  const late = { ...w.player.hls, levels: [], nextLevel: -1 };
+  w.player.hls = late;
+  w.player.dispatch('loadedmetadata');
+  assert.equal(late.nextLevel, -1);
+  late.levels = [w.level(270), w.level(720)];
+  await w.clock.advance(5000);
+  assert.equal(late.nextLevel, 1);
 });
