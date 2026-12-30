@@ -710,10 +710,21 @@ final class DALIStore {
             }
             await reconcileEngineState()
             greetSpeakers()
+            await waitForChosenSpeakers()
         } catch {
             dlog("engine failed to start \(launchToReadyMs.map { StartupTiming.label(milliseconds: $0) } ?? "?") after launch: \(error)")
             guard !phase.isOn else { return }
             phase = .error("The audio engine could not start.\n\(error)")
+        }
+    }
+
+    /// The engine often answers just before it has found the speakers. Without a second look an
+    /// idle window keeps showing them as unavailable until Play is pressed.
+    private func waitForChosenSpeakers() async {
+        for _ in 0..<24 {
+            guard !phase.isOn, speakers.contains(where: { $0.enabled && !$0.available }) else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            await refreshSpeakers()
         }
     }
 
