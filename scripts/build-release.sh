@@ -25,6 +25,19 @@ python3 scripts/tests/engine-packaging.py
 for binary in vendor/owntone/owntone vendor/owntone/lib/*.dylib vendor/owntone/lib/*.so; do
   lipo "$binary" -verify_arch "$ARCH" || { echo "Missing $ARCH in $binary"; exit 1; }
 done
+# The app promises macOS 15. A library built for a newer macOS stops the engine from starting on 15.
+APP_MINOS=$(sed -n 's/.*macOS: "\([0-9.]*\)".*/\1/p' project.yml | head -1)
+[ -n "$APP_MINOS" ] || { echo 'No macOS deployment target in project.yml'; exit 1; }
+TOO_NEW=''
+for binary in vendor/owntone/owntone vendor/owntone/lib/*.dylib vendor/owntone/lib/*.so; do
+  minos=$(vtool -arch "$ARCH" -show-build "$binary" | awk '!done && ($1 == "minos" || $1 == "version") { print $2; done = 1 }')
+  [ "$(printf '%s\n%s\n' "$APP_MINOS" "$minos" | sort -V | tail -1)" = "$APP_MINOS" ] || TOO_NEW+="  $(basename "$binary") needs macOS $minos"$'\n'
+done
+if [ -n "$TOO_NEW" ]; then
+  printf 'The app says macOS %s, but these bundled files need a newer one:\n%s' "$APP_MINOS" "$TOO_NEW"
+  if [[ "$IDENTITY" == 'Developer ID Application:'* ]]; then exit 1; fi
+  echo 'Fine for this Mac. Do not hand this build to anyone on an older macOS.'
+fi
 xcodegen generate
 xcodebuild -project DALI.xcodeproj -scheme DALI -configuration Release \
   -destination 'platform=macOS' ARCHS="$ARCH" ONLY_ACTIVE_ARCH=YES \

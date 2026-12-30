@@ -21,7 +21,7 @@ if ! xcodebuild -project "$BUILD_ROOT/project/DALI.xcodeproj" -scheme DALI \
   ARCHS="${DALI_ARCH:-arm64}" ONLY_ACTIVE_ARCH=YES \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   build > "$BUILD_ROOT/compile.log" 2>&1; then
-  rg -n -B 3 -A 6 'error:|BUILD FAILED|The following build commands failed:' \
+  grep -nE -B 3 -A 6 'error:|BUILD FAILED|The following build commands failed:' \
     "$BUILD_ROOT/compile.log" || tail -n 60 "$BUILD_ROOT/compile.log"
   exit 1
 fi
